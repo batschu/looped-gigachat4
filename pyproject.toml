@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "looped-gigachat4"
-version = "0.1.0"
-description = "Frozen-trunk recurrent-depth (Looped) adapter trainer & inference toolkit for ai-sage/GigaChat4-37B-A4B"
+version = "0.2.0"
+description = "Frozen-trunk recurrent-depth (Looped) adapter v2 trainer & inference toolkit for ai-sage/GigaChat4-37B-A4B"
 requires-python = ">=3.10"
 dependencies = [
     "torch>=2.5.0",
@@ -17,6 +17,14 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]
+gigachat4 = [
+    "accelerate>=1.0.0",
+    "einops>=0.8.0",
+    "flash-linear-attention>=0.2.0",
+]
+quant4bit = [
+    "bitsandbytes>=0.45.0",
+]
 colab = [
     "accelerate>=1.0.0",
     "datasets>=3.0.0",

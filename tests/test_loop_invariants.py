@@ -1152,3 +1152,68 @@ def test_gate_f12_frontier_mining_and_cot_compression_rlvr() -> None:
     assert grp[0]["reward"] > grp[1]["reward"] + 0.10, f"Expected compression bonus on grp[0], got {grp}"
     assert grp[2]["reward"] < 0.0, f"Expected negative reward on short failed rollout, got {grp[2]}"
     assert grp[0]["advantage"] > grp[1]["advantage"] > grp[2]["advantage"]
+
+
+def test_gate_f13_audit_regression_guards() -> None:
+    """Gate 13: Regression guards from full code audit (GDN multi-token conv, sglang v2 guard, LR groups, adaptive max_new=0)."""
+    import torch.nn.functional as F
+    from looped_gigachat4.model import _patch_gdn_multitoken_conv_update
+    from scripts.train_stage1 import _build_optimizer
+    from sglang_looped_gigachat4.modeling_looped_gigachat4 import LoopedGigaChat4RuntimeAdapter
+
+    # 1. _patch_gdn_multitoken_conv_update: seq_len==1 hits fast kernel; seq_len>4 matches 1-by-1 exact state & output!
+    calls = {"fast": 0}
+
+    def _mock_cuda_conv_update(x, state, w, bias=None, activation=None):
+        if x.shape[-1] > 1:
+            raise RuntimeError("CUDA causal_conv1d_update does not support seqlen > 1!")
+        calls["fast"] += 1
+        comb = torch.cat([state, x], dim=-1)
+        state.copy_(comb[:, :, -state.shape[-1] :])
+        out = F.conv1d(comb, w.unsqueeze(1), bias, padding=0, groups=x.shape[1])[:, :, -1:]
+        return F.silu(out) if activation in ("silu", "swish", None) else out
+
+    class _MockGDN(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.causal_conv1d_update = _mock_cuda_conv_update
+
+    gdn = _MockGDN()
+    assert _patch_gdn_multitoken_conv_update(gdn)
+    torch.manual_seed(5)
+    D, K = 8, 4
+    w = torch.randn(D, K)
+    st_seq = torch.randn(1, D, K)
+    st_blk = st_seq.clone()
+    x_blk = torch.randn(1, D, 7)  # seq_len=7 > K=4 (would crash CUDA kernel without patch!)
+
+    # Reference 1-by-1 single-token calls (each hits fast path)
+    outs_1 = []
+    for t in range(7):
+        outs_1.append(gdn.causal_conv1d_update(x_blk[:, :, t : t + 1], st_seq, w, None, "silu"))
+    ref_out = torch.cat(outs_1, dim=-1)
+    assert calls["fast"] == 7
+
+    # Multi-token block call must NOT crash and must match 1-by-1 output & final conv_state bit-tightly!
+    blk_out = gdn.causal_conv1d_update(x_blk, st_blk, w, None, "silu")
+    assert calls["fast"] == 7  # bypassed single-token CUDA kernel
+    assert torch.max(torch.abs(ref_out - blk_out)).item() < 1e-5
+    assert torch.max(torch.abs(st_seq - st_blk)).item() < 1e-6
+
+    # 2. Optimizer LR groups place pass_router_bias / rem_router_bias in lora_nowd (lora_lr, wd=0.0)
+    _, v2_model = _make_mini_v2_pair(seed=91, grad_checkpoint=False)
+    opt, _ = _build_optimizer(v2_model, lr=1e-4, lora_lr=3e-5, weight_decay=0.01)
+    by_name = {pg["name"]: pg for pg in opt.param_groups}
+    lora_nowd_ids = {id(p) for p in by_name["lora_nowd"]["params"]}
+    for k, p in v2_model.canonical_trainable_params().items():
+        if "router_bias" in k:
+            assert id(p) in lora_nowd_ids, f"{k} must be in lora_nowd group (lora_lr, wd=0)!"
+
+    # 3. generate_tokens_adaptive(max_new_tokens=0) returns prompt cleanly
+    prompt = torch.tensor([[1, 10, 20, 30]], dtype=torch.long)
+    out0, fin0, st0 = v2_model.generate_tokens_adaptive(prompt, max_new_tokens=0, max_passes=3)
+    assert torch.equal(out0, prompt) and fin0 == "length" and st0["deep_forward_calls"] == 0
+
+    # 4. SGLang pre-folded v1 runtime rejects v2 configs cleanly instead of silent corruption
+    with pytest.raises(NotImplementedError, match="v1 linear"):
+        LoopedGigaChat4RuntimeAdapter(v2_model.cfg, {}, num_passes=3)

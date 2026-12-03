@@ -100,6 +100,17 @@ class LoopedGigaChat4RuntimeAdapter(nn.Module):
         device: Optional[torch.device] = None,
     ) -> None:
         super().__init__()
+        if (
+            cfg.token_adaptive_gates
+            or cfg.enable_depth_attn
+            or cfg.mhc_num_streams >= 2
+            or cfg.pass_specific_lora_rank > 0
+        ):
+            raise NotImplementedError(
+                "Pre-folded SGLang runtime currently supports v1 linear WorkspaceEntry/CrossPassMixer adapters only. "
+                "For v2 adapters (token_adaptive_gates, depth_attn, mhc_num_streams>=2, pass_specific_lora_rank>0), "
+                "run inference via PyTorch LoopedGigaChat4 (with LoopSpec / Adaptive Halting)."
+            )
         self.cfg = cfg
         self.num_passes = max(1, int(num_passes))
         self.raw_tensors = tensors

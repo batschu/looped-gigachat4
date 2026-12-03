@@ -131,6 +131,8 @@ def _load_base_and_tokenizer(args: argparse.Namespace) -> Tuple[torch.nn.Module,
         device=device,
         load_in_4bit=args.load_in_4bit,
         compile_gated_norm=args.compile_gated_norm,
+        core_start=args.core_start,
+        core_end=args.core_end,
     )
 
     n_layers = int(base.config.num_hidden_layers)
@@ -147,7 +149,7 @@ def _build_optimizer(
     params = model.canonical_trainable_params()
 
     def _is_lora(k: str) -> bool:
-        return ("lora_" in k) or ("pass_delta" in k) or ("rem_delta" in k)
+        return ("lora_" in k) or ("pass_delta" in k) or ("rem_delta" in k) or ("router_bias" in k)
 
     groups_spec = [
         ("gate_nowd", lr, 0.0, [p for k, p in params.items() if not _is_lora(k) and LoopedGigaChat4.is_no_weight_decay_key(k)]),
@@ -320,40 +322,57 @@ def main() -> None:
         torch.cuda.manual_seed_all(args.seed)
 
     base, tok, device, valid_taps, stop_token_id = _load_base_and_tokenizer(args)
-    cfg = GigaChat4LoopConfig(
-        core_start=args.core_start,
-        core_end=args.core_end,
-        num_passes=args.max_train_passes,
-        mode=args.mode,
-        mixer_rank=args.mixer_rank,
-        entry_rank=args.mixer_rank,
-        lora_rank=args.lora_rank,
-        lora_targets=args.lora_targets,
-        lora_moe_router=not args.no_router_lora,
-        router_lora_rank=args.router_lora_rank,
-        coda_lora_rank=args.lora_rank,
-        coda_lora_layers=args.coda_lora_layers,
-        enable_dflash_bridges=args.lam_dflash > 0.0,
-        dflash_tap_layers=valid_taps,
-        deep_supervision=True,
-        grad_checkpoint=True,
-        max_passes=max(8, args.max_train_passes),
-        think_start_id=250 if args.mini_smoke else GIGACHAT4_THINK_START_ID,
-        think_end_id=stop_token_id,
-        token_adaptive_gates=args.token_adaptive_gates,
-        enable_depth_attn=args.depth_attn,
-        depth_attn_rank=args.depth_attn_rank,
-        mhc_num_streams=args.mhc_streams,
-        pass_specific_lora_rank=args.pass_lora_rank,
-        router_ste=args.router_ste,
-        router_pass_bias=args.router_pass_bias,
-        truncate_bptt_passes=args.truncate_bptt,
-        loop_cd_adaptive=args.v2,
-    )
+    resume_meta_path = Path(args.resume).with_suffix(".json") if args.resume else None
+    if resume_meta_path is not None and resume_meta_path.exists():
+        rmeta = json.loads(resume_meta_path.read_text(encoding="utf-8"))
+        if "loop_config" in rmeta:
+            cfg = GigaChat4LoopConfig.from_dict(rmeta["loop_config"])
+            cfg.num_passes = args.max_train_passes
+            cfg.deep_supervision = True
+            cfg.grad_checkpoint = True
+            cfg.max_passes = max(8, args.max_train_passes, cfg.max_passes)
+            if args.truncate_bptt > 0:
+                cfg.truncate_bptt_passes = args.truncate_bptt
+            print(f"[init] Adopted saved loop_config from {resume_meta_path}", flush=True)
+        else:
+            cfg = GigaChat4LoopConfig()
+    else:
+        cfg = GigaChat4LoopConfig(
+            core_start=args.core_start,
+            core_end=args.core_end,
+            num_passes=args.max_train_passes,
+            mode=args.mode,
+            mixer_rank=args.mixer_rank,
+            entry_rank=args.mixer_rank,
+            lora_rank=args.lora_rank,
+            lora_targets=args.lora_targets,
+            lora_moe_router=not args.no_router_lora,
+            router_lora_rank=args.router_lora_rank,
+            coda_lora_rank=args.lora_rank,
+            coda_lora_layers=args.coda_lora_layers,
+            enable_dflash_bridges=args.lam_dflash > 0.0,
+            dflash_tap_layers=valid_taps,
+            deep_supervision=True,
+            grad_checkpoint=True,
+            max_passes=max(8, args.max_train_passes),
+            think_start_id=250 if args.mini_smoke else GIGACHAT4_THINK_START_ID,
+            think_end_id=stop_token_id,
+            token_adaptive_gates=args.token_adaptive_gates,
+            enable_depth_attn=args.depth_attn,
+            depth_attn_rank=args.depth_attn_rank,
+            mhc_num_streams=args.mhc_streams,
+            pass_specific_lora_rank=args.pass_lora_rank,
+            router_ste=args.router_ste,
+            router_pass_bias=args.router_pass_bias,
+            truncate_bptt_passes=args.truncate_bptt,
+            loop_cd_adaptive=args.v2,
+        )
     model = LoopedGigaChat4(base, cfg, fast_moe_dispatch=not args.no_fast_moe)
     if args.resume:
-        model.load_adapters(args.resume, strict=False)
+        miss, unexp = model.load_adapters(args.resume, strict=False)
         print(f"[init] Warm-started adapters from {args.resume}", flush=True)
+        if miss or unexp:
+            print(f"[warn] Warm-start key diff: missing={len(miss)} ({miss[:4]}), unexpected={len(unexp)} ({unexp[:4]})", flush=True)
     elif args.verify_step0:
         _verify_step0_identity(model, device)
 
@@ -483,59 +502,68 @@ def main() -> None:
                     capture_router_stats=want_router_telemetry,
                 )
 
-                # 2. Extract T=1 teacher top-K logprobs (+ optional per-token CE for Error-Gated KL & Mono)
-                ref_idx = ref_top_lp = ref_stop_lp = ref_taps = ref_token_ce = None
+                # 2. Extract T=1 teacher top-K logprobs (+ exact full-sequence ref_ce0 for Mono & per-token CE for Error-Gated KL)
+                ref_idx = ref_top_lp = ref_stop_lp = ref_taps = ref_token_ce = ref_ce0 = None
                 step_is_direct = (not is_ret) and (not chosen_think)
                 want_sup_kl = (not is_ret) and args.lam_kl > 0.0 and (args.kl_on_all or (step_is_direct and args.kl_on_direct))
-                want_error_gate = (not is_ret) and (args.kl_error_gate_alpha > 0.0 or args.lam_mono > 0.0)
+                want_error_gate = (not is_ret) and args.kl_error_gate_alpha > 0.0
+                want_mono_ref = (not is_ret) and args.lam_mono > 0.0
 
                 ce_slice = slice(max(0, seq_len - args.kl_window), seq_len) if is_ret else slice(prompt_len - 1, -1)
-                if is_ret or want_sup_kl:
+                if is_ret or want_sup_kl or want_mono_ref:
                     with torch.no_grad():
                         kl_len = (seq_len - max(0, seq_len - args.kl_window)) if is_ret else (seq_len - prompt_len)
                         kl_w = min(args.kl_window, kl_len)
                         kl_slice = slice(seq_len - kl_w, seq_len) if is_ret else slice(seq_len - 1 - kl_w, seq_len - 1)
-                        kl_targets = ids[:, seq_len - kl_w : seq_len] if (want_error_gate and not is_ret) else None
+                        kl_targets = ids[:, seq_len - kl_w : seq_len] if (want_error_gate and want_sup_kl) else None
+                        # Run teacher Coda ONCE on ce_slice when mono ref is needed so ref_ce0 matches pass_ces apples-to-apples!
+                        teacher_slice = ce_slice if want_mono_ref else kl_slice
                         was_tr = model.training
                         model.eval()
                         if need_taps:
-                            ref_normed, coda_taps = model.head_from_core(
+                            ref_normed_t, coda_taps = model.head_from_core(
                                 s0,
                                 aux_ctx,
                                 ablate_coda_lora=True,
                                 apply_bridge=False,
-                                logit_slice=kl_slice,
+                                logit_slice=teacher_slice,
                                 skip_lm_head=True,
                                 capture_layers=valid_taps,
                             )
                             ref_taps = {**stem_cap, **coda_taps}
                         else:
-                            ref_normed = model.head_from_core(
+                            ref_normed_t = model.head_from_core(
                                 s0,
                                 aux_ctx,
                                 ablate_coda_lora=True,
                                 apply_bridge=False,
-                                logit_slice=kl_slice,
+                                logit_slice=teacher_slice,
                                 skip_lm_head=True,
                             )
-                        if kl_targets is not None:
-                            ref_idx, ref_top_lp, ref_stop_lp, ref_token_ce = extract_topk_teacher_chunked(
-                                model._project_logits,
-                                ref_normed,
-                                k=args.kl_topk,
-                                chunk_size=args.kl_chunk_size,
-                                stop_token_id=stop_token_id if args.lam_stop > 0.0 else None,
-                                targets=kl_targets,
-                                return_token_ce=True,
-                            )
-                        else:
-                            ref_idx, ref_top_lp, ref_stop_lp = extract_topk_teacher_chunked(
-                                model._project_logits,
-                                ref_normed,
-                                k=args.kl_topk,
-                                chunk_size=args.kl_chunk_size,
-                                stop_token_id=stop_token_id if args.lam_stop > 0.0 else None,
-                            )
+                        if want_mono_ref:
+                            ref_ce0 = model.chunked_lm_ce_loss(
+                                ref_normed_t, ids[:, prompt_len:], chunk_size=args.ce_chunk_size
+                            ).detach()
+                        if is_ret or want_sup_kl:
+                            ref_normed = ref_normed_t[:, -kl_w:, :] if want_mono_ref else ref_normed_t
+                            if kl_targets is not None:
+                                ref_idx, ref_top_lp, ref_stop_lp, ref_token_ce = extract_topk_teacher_chunked(
+                                    model._project_logits,
+                                    ref_normed,
+                                    k=args.kl_topk,
+                                    chunk_size=args.kl_chunk_size,
+                                    stop_token_id=stop_token_id if args.lam_stop > 0.0 else None,
+                                    targets=kl_targets,
+                                    return_token_ce=True,
+                                )
+                            else:
+                                ref_idx, ref_top_lp, ref_stop_lp = extract_topk_teacher_chunked(
+                                    model._project_logits,
+                                    ref_normed,
+                                    k=args.kl_topk,
+                                    chunk_size=args.kl_chunk_size,
+                                    stop_token_id=stop_token_id if args.lam_stop > 0.0 else None,
+                                )
                         if was_tr:
                             model.train()
 
@@ -583,7 +611,6 @@ def main() -> None:
                     ce_val = float(ce_sum.detach().item())
 
                     if args.lam_mono > 0.0 and pass_ces:
-                        ref_ce0 = ref_token_ce.mean() if ref_token_ce is not None else None
                         mono_l = monotonic_pass_margin_loss(pass_ces, ref_ce0=ref_ce0, margin=args.mono_margin)
                         total_loss = total_loss + args.lam_mono * mono_l
                         mono_val = float(mono_l.detach().item())

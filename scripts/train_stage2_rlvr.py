@@ -34,7 +34,6 @@ import subprocess
 import sys
 import tempfile
 import time
-from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -143,12 +142,6 @@ def grade_python_completion(
             return False, "timeout", think_chars
         except Exception as exc:
             return False, str(exc)[:80], think_chars
-
-
-def _grade_worker(payload: Tuple[int, str, str, bool]) -> Tuple[int, bool, str, int]:
-    idx, text, tests, req_think = payload
-    ok, reason, tc = grade_python_completion(text, tests, require_think=req_think)
-    return idx, ok, reason, tc
 
 
 def compute_rloo_advantages(
@@ -533,7 +526,7 @@ def main() -> None:
         # Optimizer (4-group zero-WD split)
         params = model.canonical_trainable_params()
         def _is_lora(k: str) -> bool:
-            return ("lora_" in k) or ("pass_delta" in k) or ("rem_delta" in k)
+            return ("lora_" in k) or ("pass_delta" in k) or ("rem_delta" in k) or ("router_bias" in k)
 
         groups = [
             ("gate_nowd", args.lr, 0.0, [p for k, p in params.items() if not _is_lora(k) and LoopedGigaChat4.is_no_weight_decay_key(k)]),
@@ -559,31 +552,33 @@ def main() -> None:
                 micro = max(1, int(args.grad_accum))
 
                 for _ in range(micro):
+                    tap_layers = cfg.dflash_tap_layers
+                    stop_tok = cfg.think_end_id
                     if rng.random() < args.ret_frac:
                         item = rng.choice(ret_bank)
                         ids = encode_retention(tok, item, seq_len=1024, enable_thinking=False).to(device=device)
                         T = rng.choice([2, 3])
-                        anchor, s0, stem_cap, aux = model.compute_stem(ids, capture_layers=GIGACHAT4_DFLASH2_TAP_LAYERS)
+                        anchor, s0, stem_cap, aux = model.compute_stem(ids, capture_layers=tap_layers)
                         kl_w = min(128, int(ids.shape[1]))
                         sl = slice(int(ids.shape[1]) - kl_w, int(ids.shape[1]))
                         with torch.no_grad():
                             model.eval()
                             ref_norm, coda_taps = model.head_from_core(
-                                s0, aux, ablate_coda_lora=True, apply_bridge=False, logit_slice=sl, skip_lm_head=True, capture_layers=GIGACHAT4_DFLASH2_TAP_LAYERS
+                                s0, aux, ablate_coda_lora=True, apply_bridge=False, logit_slice=sl, skip_lm_head=True, capture_layers=tap_layers
                             )
                             ref_idx, ref_top_lp, ref_stop_lp = extract_topk_teacher_chunked(
-                                model._project_logits, ref_norm, k=64, chunk_size=64, stop_token_id=GIGACHAT4_THINK_END_ID
+                                model._project_logits, ref_norm, k=64, chunk_size=64, stop_token_id=stop_tok
                             )
                             ref_taps = {**stem_cap, **coda_taps}
                             model.train()
                         h_ret, cur_taps = model.forward_from_stem(
-                            anchor, s0, aux, num_passes=T, logit_slice=sl, skip_lm_head=True, capture_layers=GIGACHAT4_DFLASH2_TAP_LAYERS, stem_captured=stem_cap
+                            anchor, s0, aux, num_passes=T, logit_slice=sl, skip_lm_head=True, capture_layers=tap_layers, stem_captured=stem_cap
                         )
                         loss = args.lam_kl * chunked_sparse_kl_loss(
-                            model._project_logits, h_ret, ref_idx, ref_top_lp, chunk_size=64, stop_token_id=GIGACHAT4_THINK_END_ID, ref_stop_lp=ref_stop_lp, lam_stop=args.lam_stop
+                            model._project_logits, h_ret, ref_idx, ref_top_lp, chunk_size=64, stop_token_id=stop_tok, ref_stop_lp=ref_stop_lp, lam_stop=args.lam_stop
                         )
                         if args.lam_dflash > 0.0:
-                            loss = loss + args.lam_dflash * dflash_tap_alignment_loss(cur_taps, ref_taps, GIGACHAT4_DFLASH2_TAP_LAYERS, cfg.core_start, token_slice=sl)
+                            loss = loss + args.lam_dflash * dflash_tap_alignment_loss(cur_taps, ref_taps, tap_layers, cfg.core_start, token_slice=sl)
                     else:
                         r = rng.choice(rows)
                         ids = torch.tensor([r["full_ids"]], dtype=torch.long, device=device)
@@ -596,14 +591,14 @@ def main() -> None:
                             model.eval()
                             ref_norm = model.head_from_core(s0, aux, ablate_coda_lora=True, apply_bridge=False, logit_slice=kl_sl, skip_lm_head=True)
                             ref_idx, ref_top_lp, ref_stop_lp = extract_topk_teacher_chunked(
-                                model._project_logits, ref_norm, k=64, chunk_size=64, stop_token_id=GIGACHAT4_THINK_END_ID
+                                model._project_logits, ref_norm, k=64, chunk_size=64, stop_token_id=stop_tok
                             )
                             model.train()
                         h_new = model.forward_from_stem(anchor, s0, aux, num_passes=r["T"], logit_slice=sl, skip_lm_head=True)
                         ce_theta = model.chunked_lm_ce_loss(h_new, ids[:, plen:], chunk_size=128)
                         loss = gspo_surrogate_loss(ce_theta, old_ce=r["old_ce"], advantage=r["advantage"], clip_eps=args.clip_eps, beta_anchor=args.beta_anchor)
                         loss = loss + args.lam_kl * chunked_sparse_kl_loss(
-                            model._project_logits, h_new[:, -kl_w:, :], ref_idx, ref_top_lp, chunk_size=64, stop_token_id=GIGACHAT4_THINK_END_ID, ref_stop_lp=ref_stop_lp, lam_stop=args.lam_stop
+                            model._project_logits, h_new[:, -kl_w:, :], ref_idx, ref_top_lp, chunk_size=64, stop_token_id=stop_tok, ref_stop_lp=ref_stop_lp, lam_stop=args.lam_stop
                         )
 
                     (loss / float(micro)).backward()

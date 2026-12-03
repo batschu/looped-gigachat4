@@ -314,13 +314,18 @@ def main() -> None:
         if enc is not None:
             ids, plen = enc
             s_len = int(ids.shape[1])
-            w = min(args.window, max(4, s_len - plen))
-            sequences.append((ids, slice(s_len - 1 - w, s_len - 1)))
+            if s_len >= 2:
+                w = min(args.window, max(1, s_len - plen), s_len - 1)
+                start_idx = max(0, s_len - 1 - w)
+                sequences.append((ids, slice(start_idx, s_len - 1)))
     for ret in DIRECT_RETENTION_ITEMS[:4]:
         ids = encode_retention(tok, ret, seq_len=args.seq_len, enable_thinking=False)
         s_len = int(ids.shape[1])
-        w = min(args.window, s_len)
-        sequences.append((ids, slice(s_len - w, s_len)))
+        if s_len >= 2:
+            w = min(args.window, s_len)
+            sequences.append((ids, slice(s_len - w, s_len)))
+    if not sequences:
+        raise RuntimeError("No valid calibration sequences available for HaltingHead training.")
 
     head = HaltingHead(
         hidden_size=int(model.hidden_size),

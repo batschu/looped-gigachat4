@@ -904,6 +904,8 @@ def load_gigachat4_base(
     device: Optional[torch.device] = None,
     load_in_4bit: bool = False,
     compile_gated_norm: bool = False,
+    core_start: int = 8,
+    core_end: int = 20,
 ) -> nn.Module:
     """Load frozen GigaChat4 base model across BF16 (G4), NVFP4 (~26 GB), FP8 (H100/A100 80GB), or 4-bit NF4."""
     # MUST disable HF hub kernels BEFORE/DURING from_pretrained so transformers>=5.25
@@ -930,6 +932,8 @@ def load_gigachat4_base(
             model_id,
             attn_implementation=attn_implementation,
             device=device,
+            core_start=core_start,
+            core_end=core_end,
         )
     else:
         load_kw: Dict[str, Any] = {
@@ -1015,6 +1019,39 @@ def _patch_dsa_no_grad_during_training(attn: nn.Module) -> None:
 
     attn._dsa_attention_mask = types.MethodType(_wrapped_dsa_mask, attn)
     attn._looped_dsa_patched = True
+
+
+def _patch_gdn_multitoken_conv_update(attn: nn.Module) -> bool:
+    """Guard GatedDeltaNet ``causal_conv1d_update`` for multi-token cached blocks (``seq_len > 1``).
+
+    CUDA ``causal_conv1d_update`` kernels only support single-token or ``seq_len <= conv_kernel_size``
+    updates, whereas ``LoopSpec`` parallel verification (``block_len = draft_k + 1``) and
+    ``generate_tokens_adaptive`` lazy-batch catch-up feed arbitrary ``seq_len >= 2`` chunks into
+    an existing hybrid cache. Keeps native CUDA ``causal_conv1d_update`` on ``seq_len == 1`` and
+    falls back to exact PyTorch ``F.conv1d`` state update when ``seq_len > 1``.
+    """
+    if not hasattr(attn, "causal_conv1d_update") or getattr(attn, "_looped_gdn_conv_patched", False):
+        return False
+    orig_fn = attn.causal_conv1d_update
+    if orig_fn is None:
+        return False
+
+    def _safe_conv_update(hidden_states, conv_state, weight, bias=None, activation=None, _orig=orig_fn):
+        if hidden_states.shape[-1] <= 1:
+            return _orig(hidden_states, conv_state, weight, bias, activation)
+        _, hidden_size, seq_len = hidden_states.shape
+        state_len = int(conv_state.shape[-1])
+        combined = torch.cat([conv_state, hidden_states], dim=-1).to(dtype=weight.dtype)
+        conv_state.copy_(combined[:, :, -state_len:].to(dtype=conv_state.dtype))
+        out = F.conv1d(combined, weight.unsqueeze(1), bias, padding=0, groups=hidden_size)
+        out = out[:, :, -seq_len:]
+        if activation in ("silu", "swish", None):
+            out = F.silu(out)
+        return out.to(dtype=hidden_states.dtype)
+
+    attn.causal_conv1d_update = _safe_conv_update
+    attn._looped_gdn_conv_patched = True
+    return True
 
 
 def _enable_fast_moe_on_module(moe_mod: nn.Module) -> None:
@@ -1157,6 +1194,7 @@ class LoopedGigaChat4(nn.Module):
         for idx, layer_idx in enumerate(range(self.cfg.core_start, self.cfg.core_end)):
             layer = self.base.model.layers[layer_idx]
             _patch_dsa_no_grad_during_training(layer.self_attn)
+            _patch_gdn_multitoken_conv_update(layer.self_attn)
             if fast_moe_dispatch and hasattr(layer, "mlp"):
                 _enable_fast_moe_on_module(layer.mlp)
 
@@ -1182,10 +1220,11 @@ class LoopedGigaChat4(nn.Module):
             core_steps.append(CoreStep(layer=layer, mixer=mixer, loras=loras))
         self.core_steps = nn.ModuleList(core_steps)
 
-        # Also patch prelude / coda DSA + fast MoE
+        # Also patch prelude / coda DSA + GDN multi-token conv + fast MoE
         for layer_idx in range(0, self.cfg.core_start):
             layer = self.base.model.layers[layer_idx]
             _patch_dsa_no_grad_during_training(layer.self_attn)
+            _patch_gdn_multitoken_conv_update(layer.self_attn)
             if fast_moe_dispatch and hasattr(layer, "mlp"):
                 _enable_fast_moe_on_module(layer.mlp)
 
@@ -1194,6 +1233,7 @@ class LoopedGigaChat4(nn.Module):
         for c_idx, layer_idx in enumerate(range(self.cfg.core_end, n_layers)):
             layer = self.base.model.layers[layer_idx]
             _patch_dsa_no_grad_during_training(layer.self_attn)
+            _patch_gdn_multitoken_conv_update(layer.self_attn)
             if fast_moe_dispatch and hasattr(layer, "mlp"):
                 _enable_fast_moe_on_module(layer.mlp)
             if layer_idx < coda_end and self.cfg.coda_lora_rank > 0:
@@ -2174,14 +2214,12 @@ class LoopedGigaChat4(nn.Module):
         return out
 
     @staticmethod
-    def _sample_next_token(
+    def _filter_probs(
         logits_1d: torch.Tensor,
-        temperature: float = 0.0,
+        temperature: float = 1.0,
         top_p: float = 0.95,
-    ) -> Tuple[int, Optional[torch.Tensor]]:
-        """Sample next token ID and optional filtered probability distribution."""
-        if temperature <= 0.0:
-            return int(torch.argmax(logits_1d, dim=-1).item()), None
+    ) -> torch.Tensor:
+        """Compute temperature-scaled, optional top-p filtered probability vector (no RNG draw)."""
         probs = F.softmax(logits_1d.float() / float(temperature), dim=-1)
         if 0.0 < top_p < 1.0:
             sorted_p, sorted_idx = torch.sort(probs, descending=True, dim=-1)
@@ -2192,6 +2230,19 @@ class LoopedGigaChat4(nn.Module):
             filtered = torch.zeros_like(probs)
             filtered.scatter_(-1, sorted_idx, sorted_p)
             probs = filtered
+        return probs
+
+    @classmethod
+    def _sample_next_token(
+        cls,
+        logits_1d: torch.Tensor,
+        temperature: float = 0.0,
+        top_p: float = 0.95,
+    ) -> Tuple[int, Optional[torch.Tensor]]:
+        """Sample next token ID and optional filtered probability distribution."""
+        if temperature <= 0.0:
+            return int(torch.argmax(logits_1d, dim=-1).item()), None
+        probs = cls._filter_probs(logits_1d, temperature=temperature, top_p=top_p)
         tok = int(torch.multinomial(probs, num_samples=1).item())
         return tok, probs
 
@@ -2453,9 +2504,9 @@ class LoopedGigaChat4(nn.Module):
                         corrected_tok = t_tok
                         break
                 else:
-                    _, p_t = self._sample_next_token(t_lg, temperature=temperature, top_p=top_p)
+                    p_t = self._filter_probs(t_lg, temperature=temperature, top_p=top_p)
                     p_d = draft_probs[j]
-                    assert p_t is not None and p_d is not None
+                    assert p_d is not None
                     ratio = float(p_t[d_tok].item()) / max(float(p_d[d_tok].item()), 1e-12)
                     if float(torch.rand((), device=device).item()) < min(1.0, ratio):
                         n_acc += 1
@@ -2728,10 +2779,45 @@ class LoopedGigaChat4(nn.Module):
             always halts at ``T = 1`` (100% token-identical to ``generate_tokens(num_passes=1)``).
         """
         self.eval()
-        if halting_head is not None:
-            halting_head.eval()
+        if max_new_tokens <= 0:
+            return input_ids, "length", {
+                "t1_exits": 0,
+                "deep_exits": 0,
+                "deep_forward_calls": 0,
+                "t1_exit_rate": 0.0,
+                "avg_effective_passes": 0.0,
+            }
 
         device = input_ids.device
+        if halting_head is not None:
+            halting_head.eval()
+            if next(halting_head.parameters()).device != device:
+                halting_head = halting_head.to(device=device)
+
+        # Fast-path when halting is statically disabled (avoids wasted draft_cache work)
+        never_halt = (halting_head is not None and halt_threshold > 1.0) or (
+            halting_head is None and router_entropy_threshold < 0.0
+        )
+        if max_passes > 1 and never_halt:
+            out_ids, fin = self.generate_tokens(
+                input_ids,
+                max_new_tokens=max_new_tokens,
+                num_passes=max_passes,
+                temperature=temperature,
+                top_p=top_p,
+                eos_token_id=eos_token_id,
+                loop_cd_omega=loop_cd_omega,
+                loop_cd_adaptive=loop_cd_adaptive,
+            )
+            n_gen = int(out_ids.shape[1] - input_ids.shape[1])
+            return out_ids, fin, {
+                "t1_exits": 0,
+                "deep_exits": n_gen,
+                "deep_forward_calls": n_gen,
+                "t1_exit_rate": 0.0,
+                "avg_effective_passes": float(max_passes),
+            }
+
         eos_id = int(eos_token_id if eos_token_id is not None else getattr(self.config, "eos_token_id", 2))
         eff_omega = self.cfg.loop_cd_omega if loop_cd_omega is None else float(loop_cd_omega)
         eff_adapt = self.cfg.loop_cd_adaptive if loop_cd_adaptive is None else bool(loop_cd_adaptive)
