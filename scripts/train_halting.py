@@ -155,6 +155,9 @@ def train_halting_head(
         total = 0
         halt_pred = 0
         halt_true_pos = 0
+        p0_total = 0
+        p0_halt_pred = 0
+        p0_halt_tp = 0
 
         for p in range(T - 1):
             h_cur = core_outs[p][:, tok_slice, :].detach()
@@ -166,11 +169,9 @@ def train_halting_head(
             logits = halting_head(h_cur, h_prev, router_entropy=e_p, router_jaccard=j_p, pass_frac=p_frac)
             y = labels[p]
 
-            # Dynamic class-balanced positive weight to handle high/low agreement regimes cleanly
-            pos_n = y.sum().clamp_min(1.0)
-            neg_n = (1.0 - y).sum().clamp_min(1.0)
-            pos_w = (neg_n / pos_n).clamp(0.25, 4.0)
-            losses.append(F.binary_cross_entropy_with_logits(logits, y, pos_weight=pos_w))
+            # Strictly proper unweighted BCE keeps sigmoid(logits) calibrated to true P(agree | x)
+            # so halt_threshold (e.g. 0.70 / 0.85) directly matches empirical precision!
+            losses.append(F.binary_cross_entropy_with_logits(logits, y))
 
             with torch.no_grad():
                 probs = torch.sigmoid(logits)
@@ -179,6 +180,10 @@ def train_halting_head(
                 total += int(y.numel())
                 halt_pred += int(pred_h.sum().item())
                 halt_true_pos += int((pred_h & (y >= 0.5)).sum().item())
+                if p == 0:
+                    p0_total += int(y.numel())
+                    p0_halt_pred += int(pred_h.sum().item())
+                    p0_halt_tp += int((pred_h & (y >= 0.5)).sum().item())
 
         loss = sum(losses) / float(max(1, len(losses)))
         loss.backward()
@@ -191,12 +196,14 @@ def train_halting_head(
             "acc": round(correct / max(1, total), 4),
             "halt_rate": round(halt_pred / max(1, total), 4),
             "halt_precision": round(halt_true_pos / max(1, halt_pred), 4) if halt_pred > 0 else 1.0,
+            "p0_halt_rate": round(p0_halt_pred / max(1, p0_total), 4),
+            "p0_halt_precision": round(p0_halt_tp / max(1, p0_halt_pred), 4) if p0_halt_pred > 0 else 1.0,
         }
         history.append(rec)
         if step == 0 or (step + 1) % max(1, steps // 10) == 0 or (step + 1) == steps:
             print(
                 f"[halting] step {step+1:4d}/{steps} loss={rec['loss']:.4f} "
-                f"acc={rec['acc']:.3f} halt_rate={rec['halt_rate']:.3f} prec={rec['halt_precision']:.3f}",
+                f"acc={rec['acc']:.3f} p0_halt={rec['p0_halt_rate']:.3f} p0_prec={rec['p0_halt_precision']:.3f}",
                 flush=True,
             )
 
@@ -207,6 +214,8 @@ def train_halting_head(
         "final_acc": history[-1]["acc"] if history else 0.0,
         "final_halt_rate": history[-1]["halt_rate"] if history else 0.0,
         "final_halt_precision": history[-1]["halt_precision"] if history else 1.0,
+        "final_p0_halt_rate": history[-1]["p0_halt_rate"] if history else 0.0,
+        "final_p0_halt_precision": history[-1]["p0_halt_precision"] if history else 1.0,
     }
 
 
@@ -306,12 +315,13 @@ def main() -> None:
         if args.adapter:
             model.load_adapters(args.adapter, strict=False)
 
-    # Build calibration sequences
-    pool = (
-        load_external_jsonl_or_parquet(args.data)[:64]
-        if args.data
-        else (build_verified_coding_split(n=12, seed=args.seed) + build_latent_tasks(n=8, seed=args.seed + 1))
-    )
+    # Build balanced calibration sequences (deterministically shuffled across dataset sources)
+    if args.data:
+        ext_rows = load_external_jsonl_or_parquet(args.data)
+        random.Random(args.seed).shuffle(ext_rows)
+        pool = ext_rows[:128]
+    else:
+        pool = build_verified_coding_split(n=12, seed=args.seed) + build_latent_tasks(n=8, seed=args.seed + 1)
     sequences: List[Tuple[torch.LongTensor, slice]] = []
     for item in pool:
         enc = encode_supervised(tok, item, seq_len=args.seq_len, enable_thinking=True, drop_truncated=False)

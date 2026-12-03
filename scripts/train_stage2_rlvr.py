@@ -101,6 +101,10 @@ def grade_python_completion(
     else:
         body = raw_text
 
+    # Strip GigaChat4 chatml v5 turn terminators so fenceless Python answers parse cleanly
+    for sep_tok in ("<|message_sep|>\n\n", "<|message_sep|>", "</s>"):
+        body = body.replace(sep_tok, "")
+
     code = extract_python_code(body)
     if not code or len(code) < 12:
         return False, "empty_code", think_chars
@@ -352,6 +356,7 @@ def main() -> None:
     ap.add_argument("--cot-min-chars", type=int, default=200, help="Minimum healthy <think> chars to qualify for compression bonus")
     ap.add_argument("--loopspec-rollouts", action="store_true", help="Accelerate T>=2 RLVR rollouts with exact Self-Speculative LoopSpec")
     ap.add_argument("--draft-k", type=int, default=4, help="Draft block length K when --loopspec-rollouts is enabled")
+    ap.add_argument("--max-train-seq-len", type=int, default=4096, help="Cap full rollout length during Phase 2 GSPO backward to bound VRAM")
     ap.add_argument("--out", default="runs/stage2_rlvr")
     ap.add_argument("--backup-dir", default=None)
     ap.add_argument("--ckpt-every", type=int, default=50)
@@ -393,7 +398,18 @@ def main() -> None:
     )
     model = LoopedGigaChat4(base, cfg)
     model.load_adapters(args.stage1_ckpt, strict=False)
-    print(f"[rlvr] Loaded Stage 1B adapter from {args.stage1_ckpt}", flush=True)
+
+    # Resolve full GigaChat4 stop-token set (</s> + <|message_sep|>\n\n = 128001)
+    eos_ids = set(LoopedGigaChat4._resolve_eos_ids(None, model.config))
+    if getattr(tok, "eos_token_id", None) is not None:
+        eos_ids.add(int(tok.eos_token_id))
+    if hasattr(tok, "get_added_vocab"):
+        added = tok.get_added_vocab()
+        for stop_str in ("<|message_sep|>\n\n", "<|message_sep|>", "<|eot_id|>", "<|im_end|>"):
+            if stop_str in added:
+                eos_ids.add(int(added[stop_str]))
+    eos_list = sorted(eos_ids)
+    print(f"[rlvr] Loaded Stage 1B adapter from {args.stage1_ckpt} | stop_ids={eos_list}", flush=True)
 
     rollouts_path = Path(args.rollouts_file)
     rollouts_path.parent.mkdir(parents=True, exist_ok=True)
@@ -428,6 +444,8 @@ def main() -> None:
             )
             if hasattr(prompt_ids, "input_ids"):
                 prompt_ids = prompt_ids["input_ids"]
+            elif isinstance(prompt_ids, dict) and "input_ids" in prompt_ids:
+                prompt_ids = prompt_ids["input_ids"]
             inp = torch.tensor([list(prompt_ids)], dtype=torch.long, device=device)
 
             t_code = prob.get("test_code") or prob.get("tests") or ""
@@ -442,7 +460,14 @@ def main() -> None:
             aborted_outside_frontier = False
             for k_i in range(f_k):
                 t1_temp = 0.0 if f_k == 1 else args.temperature
-                out_t1, _ = model.generate_tokens(inp, max_new_tokens=args.max_new_tokens, num_passes=1, temperature=t1_temp, top_p=0.95)
+                out_t1, _ = model.generate_tokens(
+                    inp,
+                    max_new_tokens=args.max_new_tokens,
+                    num_passes=1,
+                    temperature=t1_temp,
+                    top_p=0.95,
+                    eos_token_id=eos_list,
+                )
                 t1_txt = tok.decode(out_t1[0, inp.shape[1] :], skip_special_tokens=False)
                 ok_k, _, tc_k = grade_python_completion(
                     t1_txt, t_code, require_think=True, harness=h_kind, prefix_code=pref_c, entry_point=ep
@@ -487,12 +512,18 @@ def main() -> None:
                         draft_k=args.draft_k,
                         temperature=args.temperature,
                         top_p=0.95,
+                        eos_token_id=eos_list,
                     )
                     ls_drafted += int(ls_st.get("drafted", 0))
                     ls_accepted += int(ls_st.get("accepted", 0))
                 else:
                     out_ids, finish = model.generate_tokens(
-                        inp, max_new_tokens=args.max_new_tokens, num_passes=T, temperature=args.temperature, top_p=0.95
+                        inp,
+                        max_new_tokens=args.max_new_tokens,
+                        num_passes=T,
+                        temperature=args.temperature,
+                        top_p=0.95,
+                        eos_token_id=eos_list,
                     )
                 gen_ids = out_ids[0, inp.shape[1] :].tolist()
                 gen_txt = tok.decode(gen_ids, skip_special_tokens=False)
@@ -525,10 +556,16 @@ def main() -> None:
             # Keep only groups with non-zero reward variance (skip degenerate all-0 / all-1 groups)
             if any(abs(g["advantage"]) > 1e-4 for g in group_items):
                 all_rows.extend(group_items)
+                if len(all_rows) % (max(1, args.group_size) * 4) == 0:
+                    with rollouts_path.open("w", encoding="utf-8") as f:
+                        for r in all_rows:
+                            f.write(json.dumps(r) + "\n")
+                    _mirror(rollouts_path, backup_dir)
+            mean_gen = int(sum(len(g["full_ids"]) - len(g["prompt_ids"]) for g in group_items) / max(1, len(group_items)))
             ls_msg = f" | ls_acc={100.0 * ls_accepted / max(1, ls_drafted):.1f}%" if args.loopspec_rollouts else ""
             print(
                 f"[rollout {idx+1}/{len(problems)}] T1={t1_passes}/{f_k} ({'PASS' if t1_ok else 'FAIL'}) | "
-                f"group_pass={sum(g['passed'] for g in group_items)}/{len(group_items)}{ls_msg} | kept_total={len(all_rows)}",
+                f"group_pass={sum(g['passed'] for g in group_items)}/{len(group_items)} | avg_tok={mean_gen}{ls_msg} | kept_total={len(all_rows)}",
                 flush=True,
             )
 
@@ -544,20 +581,25 @@ def main() -> None:
         if not rows:
             raise RuntimeError(f"No RLVR rollouts found in {rollouts_path}")
 
-        # Precompute exact Stage 1B old_ce outside autograd
-        print(f"[rlvr] Precomputing Stage 1B reference NLL for {len(rows)} rollouts...", flush=True)
+        # Precompute exact Stage 1B old_ce outside autograd (with consistent max_train_seq_len cap!)
+        max_tr_len = max(64, int(args.max_train_seq_len))
+        print(f"[rlvr] Precomputing Stage 1B reference NLL for {len(rows)} rollouts (max_train_seq_len={max_tr_len})...", flush=True)
         model.eval()
         with torch.no_grad():
             for r in rows:
-                ids = torch.tensor([r["full_ids"]], dtype=torch.long, device=device)
+                f_ids = r["full_ids"][:max_tr_len]
                 plen = len(r["prompt_ids"])
-                if ids.shape[1] - plen < 4:
+                if len(f_ids) - plen < 4:
                     r["old_ce"] = None
                     continue
+                r["full_ids"] = f_ids
+                ids = torch.tensor([f_ids], dtype=torch.long, device=device)
                 anchor, s0, _, aux = model.compute_stem(ids)
                 h_old = model.forward_from_stem(anchor, s0, aux, num_passes=r["T"], logit_slice=slice(plen - 1, -1), skip_lm_head=True)
                 r["old_ce"] = float(model.chunked_lm_ce_loss(h_old, ids[:, plen:], chunk_size=128).item())
         rows = [r for r in rows if r.get("old_ce") is not None]
+        if not rows:
+            raise RuntimeError("No valid RLVR rollouts remained after length filtering.")
 
         # Optimizer (4-group zero-WD split)
         params = model.canonical_trainable_params()
@@ -590,7 +632,7 @@ def main() -> None:
                 for _ in range(micro):
                     tap_layers = cfg.dflash_tap_layers
                     stop_tok = cfg.think_end_id
-                    if rng.random() < args.ret_frac:
+                    if (args.lam_kl > 0.0 or args.lam_dflash > 0.0) and rng.random() < args.ret_frac:
                         item = rng.choice(ret_bank)
                         ids = encode_retention(tok, item, seq_len=1024, enable_thinking=False).to(device=device)
                         T = rng.choice([2, 3])
@@ -602,17 +644,21 @@ def main() -> None:
                             ref_norm, coda_taps = model.head_from_core(
                                 s0, aux, ablate_coda_lora=True, apply_bridge=False, logit_slice=sl, skip_lm_head=True, capture_layers=tap_layers
                             )
-                            ref_idx, ref_top_lp, ref_stop_lp = extract_topk_teacher_chunked(
-                                model._project_logits, ref_norm, k=64, chunk_size=64, stop_token_id=stop_tok
-                            )
+                            ref_idx = ref_top_lp = ref_stop_lp = None
+                            if args.lam_kl > 0.0:
+                                ref_idx, ref_top_lp, ref_stop_lp = extract_topk_teacher_chunked(
+                                    model._project_logits, ref_norm, k=64, chunk_size=64, stop_token_id=stop_tok
+                                )
                             ref_taps = {**stem_cap, **coda_taps}
                             model.train()
                         h_ret, cur_taps = model.forward_from_stem(
                             anchor, s0, aux, num_passes=T, logit_slice=sl, skip_lm_head=True, capture_layers=tap_layers, stem_captured=stem_cap
                         )
-                        loss = args.lam_kl * chunked_sparse_kl_loss(
-                            model._project_logits, h_ret, ref_idx, ref_top_lp, chunk_size=64, stop_token_id=stop_tok, ref_stop_lp=ref_stop_lp, lam_stop=args.lam_stop
-                        )
+                        loss = torch.zeros((), device=device, dtype=torch.float32)
+                        if args.lam_kl > 0.0 and ref_idx is not None and ref_top_lp is not None:
+                            loss = loss + args.lam_kl * chunked_sparse_kl_loss(
+                                model._project_logits, h_ret, ref_idx, ref_top_lp, chunk_size=64, stop_token_id=stop_tok, ref_stop_lp=ref_stop_lp, lam_stop=args.lam_stop
+                            )
                         if args.lam_dflash > 0.0:
                             loss = loss + args.lam_dflash * dflash_tap_alignment_loss(cur_taps, ref_taps, tap_layers, cfg.core_start, token_slice=sl)
                     else:
@@ -623,19 +669,22 @@ def main() -> None:
                         anchor, s0, _, aux = model.compute_stem(ids)
                         kl_w = min(128, int(ids.shape[1]) - plen)
                         kl_sl = slice(int(ids.shape[1]) - 1 - kl_w, int(ids.shape[1]) - 1)
-                        with torch.no_grad():
-                            model.eval()
-                            ref_norm = model.head_from_core(s0, aux, ablate_coda_lora=True, apply_bridge=False, logit_slice=kl_sl, skip_lm_head=True)
-                            ref_idx, ref_top_lp, ref_stop_lp = extract_topk_teacher_chunked(
-                                model._project_logits, ref_norm, k=64, chunk_size=64, stop_token_id=stop_tok
-                            )
-                            model.train()
+                        ref_idx = ref_top_lp = ref_stop_lp = None
+                        if args.lam_kl > 0.0:
+                            with torch.no_grad():
+                                model.eval()
+                                ref_norm = model.head_from_core(s0, aux, ablate_coda_lora=True, apply_bridge=False, logit_slice=kl_sl, skip_lm_head=True)
+                                ref_idx, ref_top_lp, ref_stop_lp = extract_topk_teacher_chunked(
+                                    model._project_logits, ref_norm, k=64, chunk_size=64, stop_token_id=stop_tok
+                                )
+                                model.train()
                         h_new = model.forward_from_stem(anchor, s0, aux, num_passes=r["T"], logit_slice=sl, skip_lm_head=True)
                         ce_theta = model.chunked_lm_ce_loss(h_new, ids[:, plen:], chunk_size=128)
                         loss = gspo_surrogate_loss(ce_theta, old_ce=r["old_ce"], advantage=r["advantage"], clip_eps=args.clip_eps, beta_anchor=args.beta_anchor)
-                        loss = loss + args.lam_kl * chunked_sparse_kl_loss(
-                            model._project_logits, h_new[:, -kl_w:, :], ref_idx, ref_top_lp, chunk_size=64, stop_token_id=stop_tok, ref_stop_lp=ref_stop_lp, lam_stop=args.lam_stop
-                        )
+                        if args.lam_kl > 0.0 and ref_idx is not None and ref_top_lp is not None:
+                            loss = loss + args.lam_kl * chunked_sparse_kl_loss(
+                                model._project_logits, h_new[:, -kl_w:, :], ref_idx, ref_top_lp, chunk_size=64, stop_token_id=stop_tok, ref_stop_lp=ref_stop_lp, lam_stop=args.lam_stop
+                            )
 
                     (loss / float(micro)).backward()
                     step_losses.append(float(loss.detach().item()))

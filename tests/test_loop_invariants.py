@@ -1252,3 +1252,60 @@ def test_gate_f13_audit_regression_guards() -> None:
     p_test = "import pytest\nfrom solution import sq\n@pytest.mark.parametrize('x,y', [(2,4),(3,9)])\ndef test_sq(x, y):\n    assert sq(x) == y\n"
     ok_p, r_p, _ = grade_python_completion(p_raw, p_test, require_think=True, harness="kodcode")
     assert ok_p and r_p == "ok"
+
+    # 8. GigaChat4 chatml v5 terminator (<|message_sep|>\n\n = 128001) auto-included in EOS set & stripped by grader
+    from types import SimpleNamespace
+    from looped_gigachat4.config import GIGACHAT4_MESSAGE_SEP_ID
+
+    gc4_cfg = SimpleNamespace(model_type="gigachat4", vocab_size=128256, eos_token_id=2)
+    eos_gc4 = LoopedGigaChat4._resolve_eos_ids(None, gc4_cfg)
+    assert 2 in eos_gc4 and GIGACHAT4_MESSAGE_SEP_ID in eos_gc4
+    mini_cfg = SimpleNamespace(model_type="gigachat4", vocab_size=256, eos_token_id=2)
+    assert LoopedGigaChat4._resolve_eos_ids(None, mini_cfg) == {2}
+    raw_fenceless = "<think>Compute square.</think>\n\ndef sq(x):\n    return x * x\n<|message_sep|>\n\n"
+    ok_f, r_f, _ = grade_python_completion(raw_fenceless, "assert sq(5) == 25\n", require_think=True)
+    assert ok_f and r_f == "ok"
+
+    # 9. Sparse active-expert NVFP4 decode path (N=1 & N=5, 32 experts) matches full 32-expert NVFP4 exact reference!
+    from looped_gigachat4.model import (
+        _FrozenNVFP4GroupedSwiGLUMoEFn,
+        _dispatch_grouped_tokens,
+        _enable_nvfp4_moe_on_module,
+    )
+
+    torch.manual_seed(17)
+    n_exp, hidden, inter, top_k = 32, 32, 16, 4
+    gu_p = torch.randint(0, 256, (n_exp, inter * 2, hidden // 2), dtype=torch.uint8)
+    gu_s = torch.rand(n_exp, inter * 2, hidden // 16, dtype=torch.float32) * 0.1
+    gu_g = torch.ones(n_exp, 2, 1, 1, dtype=torch.float32)
+    dn_p = torch.randint(0, 256, (n_exp, hidden, inter // 2), dtype=torch.uint8)
+    dn_s = torch.rand(n_exp, hidden, inter // 16, dtype=torch.float32) * 0.1
+    dn_g = torch.ones(n_exp, 1, 1, dtype=torch.float32)
+
+    class _DummyMoE(torch.nn.Module):
+        def moe(self, h, idx, w):
+            raise NotImplementedError
+
+    dm = _DummyMoE()
+    _enable_nvfp4_moe_on_module(dm, gu_p, gu_s, gu_g, dn_p, dn_s, dn_g, swiglu_limit=10.0)
+    for n_tok in (1, 5):
+        h_in = torch.randn(n_tok, hidden, dtype=torch.float32)
+        idx = torch.stack([torch.randperm(n_exp)[:top_k] for _ in range(n_tok)], dim=0)
+        wts = torch.softmax(torch.randn(n_tok, top_k), dim=-1)
+        got_sparse = dm.moe(h_in, idx, wts)
+        # Reference full-expert NVFP4 path (requires_grad forces full path!)
+        x_s, s_tok, s_w, offs = _dispatch_grouped_tokens(h_in, idx, wts, n_exp)
+        out_s = _FrozenNVFP4GroupedSwiGLUMoEFn.apply(x_s, gu_p, gu_s, gu_g, dn_p, dn_s, dn_g, offs, 10.0)
+        ref_full = torch.zeros_like(h_in)
+        ref_full.index_add_(0, s_tok, out_s * s_w.unsqueeze(-1))
+        assert torch.max(torch.abs(got_sparse - ref_full)).item() < 1e-5, f"Sparse NVFP4 decode mismatch at N={n_tok}"
+
+    # 10. Unweighted calibrated HaltingHead training reaches high p0_halt_rate when T=1 == T=3 (no pos_weight bias!)
+    from looped_gigachat4.modules import HaltingHead
+    from scripts.train_halting import train_halting_head
+
+    _, m_id = _make_mini_v2_pair(seed=101, grad_checkpoint=False)  # Step-0 identity: T=1 == T=3 100%!
+    cal_head = HaltingHead(hidden_size=48, proj_rank=16, mlp_dim=32)
+    cal_seqs = [(torch.randint(3, 240, (1, 20), dtype=torch.long), slice(4, 19)) for _ in range(4)]
+    m_cal = train_halting_head(m_id, cal_head, cal_seqs, num_passes=3, steps=25, lr=5e-3, chunk_size=16, threshold=0.70, seed=7)
+    assert m_cal["final_p0_halt_rate"] >= 0.85, f"Expected calibrated p0_halt_rate >= 0.85 on identity model, got {m_cal}"

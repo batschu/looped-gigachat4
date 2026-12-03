@@ -177,6 +177,17 @@ def main() -> None:
     model.eval()
     h_head = HaltingHead.load_checkpoint(args.halting_head, device=device) if args.halting_head else None
 
+    eos_ids = set(LoopedGigaChat4._resolve_eos_ids(None, model.config))
+    if getattr(tok, "eos_token_id", None) is not None:
+        eos_ids.add(int(tok.eos_token_id))
+    if hasattr(tok, "get_added_vocab"):
+        added = tok.get_added_vocab()
+        for stop_str in ("<|message_sep|>\n\n", "<|message_sep|>", "<|eot_id|>", "<|im_end|>"):
+            if stop_str in added:
+                eos_ids.add(int(added[stop_str]))
+    eos_list = sorted(eos_ids)
+    print(f"[eval] Resolved stop_ids={eos_list}", flush=True)
+
     items = build_verified_coding_split(n=args.n_items, seed=args.seed)
     results: Dict[str, Any] = {}
 
@@ -211,6 +222,8 @@ def main() -> None:
             )
             if hasattr(pids, "input_ids"):
                 pids = pids["input_ids"]
+            elif isinstance(pids, dict) and "input_ids" in pids:
+                pids = pids["input_ids"]
             inp = torch.tensor([list(pids)], dtype=torch.long, device=device)
             if use_ad:
                 out_ids, finish, ad_st = model.generate_tokens_adaptive(
@@ -218,6 +231,7 @@ def main() -> None:
                     max_new_tokens=args.max_new_tokens,
                     max_passes=T,
                     temperature=0.0,
+                    eos_token_id=eos_list,
                     loop_cd_omega=omega,
                     loop_cd_adaptive=args.loop_cd_adaptive,
                     halting_head=h_head,
@@ -234,6 +248,7 @@ def main() -> None:
                     draft_passes=1,
                     draft_k=args.draft_k,
                     temperature=0.0,
+                    eos_token_id=eos_list,
                     loop_cd_omega=omega,
                     loop_cd_adaptive=args.loop_cd_adaptive,
                 )
@@ -246,6 +261,7 @@ def main() -> None:
                     max_new_tokens=args.max_new_tokens,
                     num_passes=T,
                     temperature=0.0,
+                    eos_token_id=eos_list,
                     loop_cd_omega=omega,
                     loop_cd_adaptive=args.loop_cd_adaptive,
                 )

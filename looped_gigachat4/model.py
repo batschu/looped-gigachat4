@@ -29,7 +29,7 @@ from safetensors.torch import save_file as save_safetensors
 from torch.utils.checkpoint import checkpoint as grad_ckpt
 
 from .cache import LoopedGigaChat4DynamicCache
-from .config import GigaChat4LoopConfig
+from .config import GIGACHAT4_MESSAGE_SEP_ID, GigaChat4LoopConfig
 from .losses import apply_logit_softcapping, chunked_lm_ce_loss
 from .modules import (
     CoreStep,
@@ -344,7 +344,7 @@ def _dequant_nvfp4_3d(
     global _COMPILED_NVFP4_DEQUANT_FN
     if packed.is_cuda and hasattr(torch, "compile"):
         if _COMPILED_NVFP4_DEQUANT_FN is None:
-            _COMPILED_NVFP4_DEQUANT_FN = torch.compile(_dequant_nvfp4_3d_eager, dynamic=False)
+            _COMPILED_NVFP4_DEQUANT_FN = torch.compile(_dequant_nvfp4_3d_eager, dynamic=True)
         return _COMPILED_NVFP4_DEQUANT_FN(packed, scale, inv_gscale, byte_lut)
     return _dequant_nvfp4_3d_eager(packed, scale, inv_gscale, byte_lut)
 
@@ -554,8 +554,55 @@ def _enable_nvfp4_moe_on_module(
     moe_mod._nvfp4_swiglu_limit = float(swiglu_limit)
 
     def _nvfp4_moe(self_moe, hidden_states: torch.Tensor, topk_indices: torch.Tensor, topk_weights: torch.Tensor) -> torch.Tensor:
+        n_tokens = int(hidden_states.shape[0])
+        num_e = int(self_moe._nvfp4_num_experts)
+        # Fast sparse active-expert decode path (inference / rollouts with small token batch N <= 16):
+        # Unpacks ONLY the unique active experts (e.g. 8/192 at N=1 -> 24x less VRAM & PCIe traffic!).
+        if (not hidden_states.requires_grad) and n_tokens <= 16 and num_e > 16:
+            flat_e = topk_indices.reshape(-1)
+            active_e, inv_e = torch.unique(flat_e, return_inverse=True)
+            n_act = int(active_e.numel())
+            if n_act < (num_e // 2):
+                dev = hidden_states.device
+                lut = _get_nvfp4_byte_lut(dev, hidden_states.dtype)
+                sel = active_e.to(device=self_moe._nvfp4_gu_packed.device)
+                gu_p = self_moe._nvfp4_gu_packed.index_select(0, sel)
+                gu_s = self_moe._nvfp4_gu_scale.index_select(0, sel)
+                gu_g = self_moe._nvfp4_gu_inv_gscale.index_select(0, sel)
+                dn_p = self_moe._nvfp4_down_packed.index_select(0, sel)
+                dn_s = self_moe._nvfp4_down_scale.index_select(0, sel)
+                dn_g = self_moe._nvfp4_down_inv_gscale.index_select(0, sel)
+                if gu_p.device != dev:
+                    gu_p = gu_p.to(device=dev, non_blocking=True)
+                    gu_s = gu_s.to(device=dev, non_blocking=True)
+                    gu_g = gu_g.to(device=dev, non_blocking=True)
+                    dn_p = dn_p.to(device=dev, non_blocking=True)
+                    dn_s = dn_s.to(device=dev, non_blocking=True)
+                    dn_g = dn_g.to(device=dev, non_blocking=True)
+                w_gu = _dequant_nvfp4_3d_eager(gu_p, gu_s, gu_g, lut)
+                w_dn = _dequant_nvfp4_3d_eager(dn_p, dn_s, dn_g, lut)
+                if n_tokens == 1:
+                    x_b = hidden_states.unsqueeze(0).expand(n_act, 1, -1)
+                    gu = torch.bmm(x_b, w_gu.transpose(1, 2)).squeeze(1)
+                    act = _swiglu_limit_fwd(gu, self_moe._nvfp4_swiglu_limit)
+                    out = torch.bmm(act.unsqueeze(1), w_dn.transpose(1, 2)).squeeze(1)
+                    final = (
+                        out.index_select(0, inv_e).to(dtype=topk_weights.dtype) * topk_weights[0].unsqueeze(-1)
+                    ).sum(dim=0, keepdim=True)
+                    return final.to(dtype=hidden_states.dtype)
+                x_sorted, sorted_tokens, sorted_weights, offs = _dispatch_grouped_tokens(
+                    hidden_states, inv_e.view_as(topk_indices), topk_weights, n_act
+                )
+                gu = _grouped_mm_op(x_sorted, w_gu.transpose(1, 2), offs)
+                act = _swiglu_limit_fwd(gu, self_moe._nvfp4_swiglu_limit)
+                out_sorted = _grouped_mm_op(act, w_dn.transpose(1, 2), offs)
+                weighted = out_sorted.to(dtype=topk_weights.dtype) * sorted_weights.unsqueeze(-1)
+                final = torch.zeros_like(hidden_states, dtype=topk_weights.dtype)
+                final.index_add_(0, sorted_tokens, weighted)
+                return final.to(dtype=hidden_states.dtype)
+
         x_sorted, sorted_tokens, sorted_weights, offs = _dispatch_grouped_tokens(
-            hidden_states, topk_indices, topk_weights, self_moe._nvfp4_num_experts
+            hidden_states, topk_indices, topk_weights, num_e
         )
         out_sorted = _FrozenNVFP4GroupedSwiGLUMoEFn.apply(
             x_sorted,
@@ -679,6 +726,13 @@ def enable_compiled_gated_norm(base: nn.Module) -> int:
     """
     global _COMPILED_GATED_NORM_FN
     if _COMPILED_GATED_NORM_FN is None and hasattr(torch, "compile"):
+        try:
+            import torch._dynamo as _dynamo
+
+            if getattr(_dynamo.config, "cache_size_limit", 8) < 32:
+                _dynamo.config.cache_size_limit = 32
+        except Exception:
+            pass
         _COMPILED_GATED_NORM_FN = torch.compile(_gated_norm_stateless, dynamic=True)
 
     compiled_fn = _COMPILED_GATED_NORM_FN
@@ -2254,10 +2308,20 @@ class LoopedGigaChat4(nn.Module):
     def _resolve_eos_ids(eos_token_id: Optional[Union[int, Sequence[int]]], config: Any) -> set[int]:
         raw = eos_token_id if eos_token_id is not None else getattr(config, "eos_token_id", 2)
         if raw is None:
-            return {2}
-        if isinstance(raw, (list, tuple, set)):
-            return {int(x) for x in raw}
-        return {int(raw)}
+            ids: set[int] = {2}
+        elif isinstance(raw, (list, tuple, set)):
+            ids = {int(x) for x in raw}
+        else:
+            ids = {int(raw)}
+        # GigaChat 4 chatml v5 terminates every assistant turn with <|message_sep|>\n\n (128001),
+        # even though config.eos_token_id only lists </s> (2). Auto-include 128001 when unspecified
+        # on full-vocab GigaChat4 models so generation stops cleanly at end-of-turn!
+        if eos_token_id is None:
+            mtype = str(getattr(config, "model_type", "") or "").lower()
+            vsize = int(getattr(config, "vocab_size", 0) or 0)
+            if mtype == "gigachat4" and vsize > GIGACHAT4_MESSAGE_SEP_ID:
+                ids.add(GIGACHAT4_MESSAGE_SEP_ID)
+        return ids
 
     @torch.no_grad()
     def generate_tokens(
@@ -2302,6 +2366,7 @@ class LoopedGigaChat4(nn.Module):
             num_passes=num_passes,
             past_key_values=cache,
             use_cache=True,
+            logit_slice=slice(-1, None),
             loop_cd_omega=eff_omega,
             loop_cd_adaptive=eff_adapt,
             thinking_mask=t_mask,
@@ -2419,6 +2484,7 @@ class LoopedGigaChat4(nn.Module):
             num_passes=num_passes,
             past_key_values=target_cache,
             use_cache=True,
+            logit_slice=slice(-1, None),
             loop_cd_omega=eff_omega,
             loop_cd_adaptive=eff_adapt,
             thinking_mask=t_mask_pref,
@@ -2429,6 +2495,8 @@ class LoopedGigaChat4(nn.Module):
             num_passes=draft_passes,
             past_key_values=draft_cache,
             use_cache=True,
+            logit_slice=slice(-1, None),
+            skip_lm_head=True,
             loop_cd_omega=0.0 if draft_passes < 2 else eff_omega,
             loop_cd_adaptive=eff_adapt if draft_passes >= 2 else False,
             thinking_mask=t_mask_pref if draft_passes >= 2 else None,
@@ -2574,6 +2642,7 @@ class LoopedGigaChat4(nn.Module):
                     num_passes=draft_passes,
                     past_key_values=draft_cache,
                     use_cache=True,
+                    skip_lm_head=True,
                     loop_cd_omega=0.0 if draft_passes < 2 else eff_omega,
                     loop_cd_adaptive=eff_adapt if draft_passes >= 2 else False,
                     thinking_mask=last_blk_mask,
@@ -2605,6 +2674,8 @@ class LoopedGigaChat4(nn.Module):
                     num_passes=num_passes,
                     past_key_values=target_cache,
                     use_cache=True,
+                    logit_slice=slice(-1, None),
+                    skip_lm_head=True,
                     loop_cd_omega=eff_omega,
                     loop_cd_adaptive=eff_adapt,
                     thinking_mask=pref_mask,
@@ -2614,6 +2685,8 @@ class LoopedGigaChat4(nn.Module):
                     num_passes=draft_passes,
                     past_key_values=draft_cache,
                     use_cache=True,
+                    logit_slice=slice(-1, None),
+                    skip_lm_head=True,
                     loop_cd_omega=0.0 if draft_passes < 2 else eff_omega,
                     loop_cd_adaptive=eff_adapt if draft_passes >= 2 else False,
                     thinking_mask=pref_mask if draft_passes >= 2 else None,
@@ -2879,11 +2952,18 @@ class LoopedGigaChat4(nn.Module):
             else None
         )
 
-        # Prefill T=1 draft cache (captures Pass-0 kinematics before Coda)
+        # Prefill T=1 draft cache (captures Pass-0 kinematics before Coda; decides halt BEFORE lm_head!)
         draft_cache = self.make_loop_cache(num_passes=1)
         anchor_p, s0_p, ent_p, aux_p = self._run_pass0_cached_step(input_ids, draft_cache)
+        halt_tok0 = _should_halt(anchor_p[:, -1:, :], s0_p[:, -1:, :], ent_p[:, -1:])
         d_logits_p = self.head_from_core(
-            s0_p, aux_p, ablate_coda_lora=True, apply_bridge=False, past_key_values=draft_cache
+            s0_p,
+            aux_p,
+            ablate_coda_lora=True,
+            apply_bridge=False,
+            logit_slice=slice(-1, None),
+            skip_lm_head=(not halt_tok0),
+            past_key_values=draft_cache,
         )
 
         # Lazy-initialize target_cache only if/when a deep pass is actually requested!
@@ -2894,7 +2974,7 @@ class LoopedGigaChat4(nn.Module):
         deep_exits = 0
         deep_calls = 0
 
-        def _ensure_target_prefilled() -> torch.Tensor:
+        def _ensure_target_prefilled(need_logits: bool = True) -> torch.Tensor:
             nonlocal target_cache, deep_calls
             if target_cache is None:
                 target_cache = self.make_loop_cache(num_passes=max_passes)
@@ -2904,6 +2984,8 @@ class LoopedGigaChat4(nn.Module):
                     num_passes=max_passes,
                     past_key_values=target_cache,
                     use_cache=True,
+                    logit_slice=slice(-1, None),
+                    skip_lm_head=(not need_logits),
                     loop_cd_omega=eff_omega,
                     loop_cd_adaptive=eff_adapt,
                     thinking_mask=t_mask_pref,
@@ -2912,12 +2994,12 @@ class LoopedGigaChat4(nn.Module):
             raise RuntimeError("target_cache already initialized")
 
         # Token 0 decision
-        if _should_halt(anchor_p[:, -1:, :], s0_p[:, -1:, :], ent_p[:, -1:]):
+        if halt_tok0:
             t1_exits += 1
             cur_tok, _ = self._sample_next_token(d_logits_p[0, -1, :], temperature=temperature, top_p=top_p)
         else:
             deep_exits += 1
-            t_lg0 = _ensure_target_prefilled()
+            t_lg0 = _ensure_target_prefilled(need_logits=True)
             cur_tok, _ = self._sample_next_token(t_lg0[0, -1, :], temperature=temperature, top_p=top_p)
 
         generated: List[int] = [cur_tok]
@@ -2946,7 +3028,7 @@ class LoopedGigaChat4(nn.Module):
                         s0_s, aux_s, ablate_coda_lora=True, apply_bridge=False, skip_lm_head=True, past_key_values=draft_cache
                     )
                     if target_cache is None:
-                        _ = _ensure_target_prefilled()
+                        _ = _ensure_target_prefilled(need_logits=False)
                     batch_toks = pending_toks + [cur_tok]
                     batch_think = pending_think + [in_think]
                     pending_toks.clear()
@@ -2963,6 +3045,7 @@ class LoopedGigaChat4(nn.Module):
                         num_passes=max_passes,
                         past_key_values=target_cache,
                         use_cache=True,
+                        logit_slice=slice(-1, None),
                         loop_cd_omega=eff_omega,
                         loop_cd_adaptive=eff_adapt,
                         thinking_mask=blk_mask,
