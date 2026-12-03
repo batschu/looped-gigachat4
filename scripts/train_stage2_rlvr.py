@@ -109,12 +109,18 @@ def grade_python_completion(
         td_p = Path(td)
         if harness == "kodcode":
             (td_p / "solution.py").write_text(f"{code}\n", encoding="utf-8")
+            (td_p / "test_solution.py").write_text(f"{tests}\n", encoding="utf-8")
             runner = (
-                "import sys\n"
+                "import inspect, sys\n"
                 "sys.path.insert(0, '.')\n"
-                f"{tests}\n\n"
-                "_fns = [v for k, v in list(globals().items()) if k.startswith('test_') and callable(v)]\n"
+                "import test_solution as _ts\n"
+                "_fns = [v for k, v in vars(_ts).items() if k.startswith('test_') and callable(v)]\n"
                 "assert _fns, 'no test_* functions found'\n"
+                "_needs_pytest = any(len(inspect.signature(fn).parameters) > 0 for fn in _fns)\n"
+                "if _needs_pytest:\n"
+                "    import pytest\n"
+                "    rc = pytest.main(['-q', 'test_solution.py'])\n"
+                "    sys.exit(int(rc))\n"
                 "for _fn in _fns:\n"
                 "    _fn()\n"
             )

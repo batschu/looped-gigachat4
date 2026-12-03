@@ -321,21 +321,26 @@ def main() -> None:
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(args.seed)
 
-    base, tok, device, valid_taps, stop_token_id = _load_base_and_tokenizer(args)
+    # Pre-read resumed loop_config BEFORE loading base model so NVFP4 VRAM residency uses exact core_start/core_end
+    resume_cfg_loaded: Optional[GigaChat4LoopConfig] = None
     resume_meta_path = Path(args.resume).with_suffix(".json") if args.resume else None
     if resume_meta_path is not None and resume_meta_path.exists():
         rmeta = json.loads(resume_meta_path.read_text(encoding="utf-8"))
         if "loop_config" in rmeta:
-            cfg = GigaChat4LoopConfig.from_dict(rmeta["loop_config"])
-            cfg.num_passes = args.max_train_passes
-            cfg.deep_supervision = True
-            cfg.grad_checkpoint = True
-            cfg.max_passes = max(8, args.max_train_passes, cfg.max_passes)
-            if args.truncate_bptt > 0:
-                cfg.truncate_bptt_passes = args.truncate_bptt
-            print(f"[init] Adopted saved loop_config from {resume_meta_path}", flush=True)
-        else:
-            cfg = GigaChat4LoopConfig()
+            resume_cfg_loaded = GigaChat4LoopConfig.from_dict(rmeta["loop_config"])
+            args.core_start = resume_cfg_loaded.core_start
+            args.core_end = resume_cfg_loaded.core_end
+
+    base, tok, device, valid_taps, stop_token_id = _load_base_and_tokenizer(args)
+    if resume_cfg_loaded is not None:
+        cfg = resume_cfg_loaded
+        cfg.num_passes = args.max_train_passes
+        cfg.deep_supervision = True
+        cfg.grad_checkpoint = True
+        cfg.max_passes = max(8, args.max_train_passes, cfg.max_passes)
+        if args.truncate_bptt > 0:
+            cfg.truncate_bptt_passes = args.truncate_bptt
+        print(f"[init] Adopted saved loop_config from {resume_meta_path}", flush=True)
     else:
         cfg = GigaChat4LoopConfig(
             core_start=args.core_start,
@@ -505,12 +510,13 @@ def main() -> None:
                 # 2. Extract T=1 teacher top-K logprobs (+ exact full-sequence ref_ce0 for Mono & per-token CE for Error-Gated KL)
                 ref_idx = ref_top_lp = ref_stop_lp = ref_taps = ref_token_ce = ref_ce0 = None
                 step_is_direct = (not is_ret) and (not chosen_think)
+                want_ret_kl = is_ret and args.lam_kl > 0.0
                 want_sup_kl = (not is_ret) and args.lam_kl > 0.0 and (args.kl_on_all or (step_is_direct and args.kl_on_direct))
                 want_error_gate = (not is_ret) and args.kl_error_gate_alpha > 0.0
                 want_mono_ref = (not is_ret) and args.lam_mono > 0.0
 
                 ce_slice = slice(max(0, seq_len - args.kl_window), seq_len) if is_ret else slice(prompt_len - 1, -1)
-                if is_ret or want_sup_kl or want_mono_ref:
+                if want_ret_kl or need_taps or want_sup_kl or want_mono_ref:
                     with torch.no_grad():
                         kl_len = (seq_len - max(0, seq_len - args.kl_window)) if is_ret else (seq_len - prompt_len)
                         kl_w = min(args.kl_window, kl_len)
@@ -544,7 +550,7 @@ def main() -> None:
                             ref_ce0 = model.chunked_lm_ce_loss(
                                 ref_normed_t, ids[:, prompt_len:], chunk_size=args.ce_chunk_size
                             ).detach()
-                        if is_ret or want_sup_kl:
+                        if want_ret_kl or want_sup_kl:
                             ref_normed = ref_normed_t[:, -kl_w:, :] if want_mono_ref else ref_normed_t
                             if kl_targets is not None:
                                 ref_idx, ref_top_lp, ref_stop_lp, ref_token_ce = extract_topk_teacher_chunked(

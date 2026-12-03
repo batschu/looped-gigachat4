@@ -1569,21 +1569,25 @@ class LoopedGigaChat4(nn.Module):
         q_pos = cache_position[:, None]
         k_pos = torch.arange(kv_len, device=device)[None, :]
         neg_inf = torch.finfo(hidden_states.dtype).min
-        causal = torch.where(
-            k_pos <= q_pos,
-            torch.zeros((seq_len, kv_len), device=device, dtype=hidden_states.dtype),
-            torch.full((seq_len, kv_len), neg_inf, device=device, dtype=hidden_states.dtype),
-        ).view(1, 1, seq_len, kv_len).expand(bsz, 1, seq_len, kv_len)
+        valid = (k_pos <= q_pos).view(1, 1, seq_len, kv_len).expand(bsz, 1, seq_len, kv_len)
 
         padding_mask = None
         if attention_mask is not None and attention_mask.dim() == 2:
             padding_mask = attention_mask
-            pad_bias = torch.where(
-                attention_mask[:, None, None, :kv_len].bool(),
-                torch.zeros((bsz, 1, 1, kv_len), device=device, dtype=hidden_states.dtype),
-                torch.full((bsz, 1, 1, kv_len), neg_inf, device=device, dtype=hidden_states.dtype),
-            )
-            causal = causal + pad_bias
+            key_valid = attention_mask[:, None, None, :kv_len].bool()
+            valid = valid & key_valid
+            # Prevent all-masked query rows (e.g. left-padded prefix tokens) from producing
+            # softmax([-inf, ...]) == NaN that would contaminate downstream GDN recurrence.
+            all_masked = ~valid.any(dim=-1, keepdim=True)
+            if all_masked.any():
+                diag = (k_pos == q_pos).view(1, 1, seq_len, kv_len)
+                valid = valid | (all_masked & diag)
+
+        causal = torch.where(
+            valid,
+            torch.zeros((1, 1, 1, 1), device=device, dtype=hidden_states.dtype),
+            torch.full((1, 1, 1, 1), neg_inf, device=device, dtype=hidden_states.dtype),
+        )
 
         return causal, padding_mask, position_ids, cache_position, pos_emb
 
@@ -2246,6 +2250,15 @@ class LoopedGigaChat4(nn.Module):
         tok = int(torch.multinomial(probs, num_samples=1).item())
         return tok, probs
 
+    @staticmethod
+    def _resolve_eos_ids(eos_token_id: Optional[Union[int, Sequence[int]]], config: Any) -> set[int]:
+        raw = eos_token_id if eos_token_id is not None else getattr(config, "eos_token_id", 2)
+        if raw is None:
+            return {2}
+        if isinstance(raw, (list, tuple, set)):
+            return {int(x) for x in raw}
+        return {int(raw)}
+
     @torch.no_grad()
     def generate_tokens(
         self,
@@ -2255,13 +2268,17 @@ class LoopedGigaChat4(nn.Module):
         num_passes: int = 2,
         temperature: float = 0.0,
         top_p: float = 0.95,
-        eos_token_id: Optional[int] = None,
+        eos_token_id: Optional[Union[int, Sequence[int]]] = None,
         loop_cd_omega: Optional[float] = None,
         loop_cd_adaptive: Optional[bool] = None,
     ) -> Tuple[torch.LongTensor, str]:
         """Autoregressive cached decode with per-token ``<think>...</think>`` LoopCD tracking."""
+        if input_ids.dim() != 2 or input_ids.shape[0] != 1:
+            raise ValueError(f"generate_tokens expects input_ids shape [1, S], got {tuple(input_ids.shape)}")
         self.eval()
-        eos_id = int(eos_token_id if eos_token_id is not None else getattr(self.config, "eos_token_id", 2))
+        if max_new_tokens <= 0:
+            return input_ids, "length"
+        eos_ids = self._resolve_eos_ids(eos_token_id, self.config)
         cache = self.make_loop_cache(num_passes=num_passes)
         eff_omega = self.cfg.loop_cd_omega if loop_cd_omega is None else float(loop_cd_omega)
         eff_adapt = self.cfg.loop_cd_adaptive if loop_cd_adaptive is None else bool(loop_cd_adaptive)
@@ -2297,7 +2314,7 @@ class LoopedGigaChat4(nn.Module):
         for _ in range(max_new_tokens):
             tok_id, _ = self._sample_next_token(next_logits[0], temperature=temperature, top_p=top_p)
             generated.append(tok_id)
-            if tok_id == eos_id:
+            if tok_id in eos_ids:
                 finish_reason = "stop"
                 break
             if tok_id == self.cfg.think_start_id:
@@ -2336,7 +2353,7 @@ class LoopedGigaChat4(nn.Module):
         draft_k: int = 4,
         temperature: float = 0.0,
         top_p: float = 0.95,
-        eos_token_id: Optional[int] = None,
+        eos_token_id: Optional[Union[int, Sequence[int]]] = None,
         loop_cd_omega: Optional[float] = None,
         loop_cd_adaptive: Optional[bool] = None,
     ) -> Tuple[torch.LongTensor, str, Dict[str, Any]]:
@@ -2350,6 +2367,8 @@ class LoopedGigaChat4(nn.Module):
           - Greedy (``temperature <= 0``): 100% token-for-token identical output to ``generate_tokens(num_passes)``.
           - Sampling (``temperature > 0``): exact target distribution via speculative rejection sampling.
         """
+        if input_ids.dim() != 2 or input_ids.shape[0] != 1:
+            raise ValueError(f"generate_tokens_loopspec expects input_ids shape [1, S], got {tuple(input_ids.shape)}")
         self.eval()
         if num_passes <= draft_passes or draft_k <= 0 or max_new_tokens <= 1:
             out_ids, fin = self.generate_tokens(
@@ -2372,7 +2391,7 @@ class LoopedGigaChat4(nn.Module):
             }
 
         device = input_ids.device
-        eos_id = int(eos_token_id if eos_token_id is not None else getattr(self.config, "eos_token_id", 2))
+        eos_ids = self._resolve_eos_ids(eos_token_id, self.config)
         eff_omega = self.cfg.loop_cd_omega if loop_cd_omega is None else float(loop_cd_omega)
         eff_adapt = self.cfg.loop_cd_adaptive if loop_cd_adaptive is None else bool(loop_cd_adaptive)
 
@@ -2418,7 +2437,7 @@ class LoopedGigaChat4(nn.Module):
         cur_tok, _ = self._sample_next_token(t_logits[0, -1, :], temperature=temperature, top_p=top_p)
         generated: List[int] = [cur_tok]
         finish_reason = "length"
-        if cur_tok == eos_id:
+        if cur_tok in eos_ids:
             finish_reason = "stop"
             out_ids = torch.cat([input_ids, torch.tensor([generated], dtype=torch.long, device=device)], dim=1)
             return out_ids, finish_reason, {
@@ -2467,7 +2486,7 @@ class LoopedGigaChat4(nn.Module):
                 block_toks.append(d_tok)
                 block_think.append(d_think)
                 last_d = d_tok
-                if d_tok == eos_id:
+                if d_tok in eos_ids:
                     break
 
             total_drafted += len(draft_toks)
@@ -2522,7 +2541,7 @@ class LoopedGigaChat4(nn.Module):
             hit_stop = False
             for d_tok in draft_toks[:n_acc]:
                 generated.append(d_tok)
-                if d_tok == eos_id:
+                if d_tok in eos_ids:
                     finish_reason = "stop"
                     hit_stop = True
                     break
@@ -2537,7 +2556,7 @@ class LoopedGigaChat4(nn.Module):
                 # All drafted tokens passed! Emit free bonus token from v_logits[:, -1]; ZERO target rollback!
                 bonus_tok, _ = self._sample_next_token(v_logits[0, len(draft_toks), :], temperature=temperature, top_p=top_p)
                 generated.append(bonus_tok)
-                if bonus_tok == eos_id:
+                if bonus_tok in eos_ids:
                     finish_reason = "stop"
                     break
                 in_think = _adv_think(in_think, bonus_tok)
@@ -2563,7 +2582,7 @@ class LoopedGigaChat4(nn.Module):
             else:
                 assert corrected_tok is not None
                 generated.append(corrected_tok)
-                if corrected_tok == eos_id:
+                if corrected_tok in eos_ids:
                     finish_reason = "stop"
                     break
                 in_think = _adv_think(in_think, corrected_tok)
@@ -2757,7 +2776,7 @@ class LoopedGigaChat4(nn.Module):
         max_passes: int = 3,
         temperature: float = 0.0,
         top_p: float = 0.95,
-        eos_token_id: Optional[int] = None,
+        eos_token_id: Optional[Union[int, Sequence[int]]] = None,
         loop_cd_omega: Optional[float] = None,
         loop_cd_adaptive: Optional[bool] = None,
         halting_head: Optional[HaltingHead] = None,
@@ -2778,6 +2797,8 @@ class LoopedGigaChat4(nn.Module):
           - ``halt_threshold <= 0.0`` (or ``router_entropy_threshold >= 1.0`` when no head):
             always halts at ``T = 1`` (100% token-identical to ``generate_tokens(num_passes=1)``).
         """
+        if input_ids.dim() != 2 or input_ids.shape[0] != 1:
+            raise ValueError(f"generate_tokens_adaptive expects input_ids shape [1, S], got {tuple(input_ids.shape)}")
         self.eval()
         if max_new_tokens <= 0:
             return input_ids, "length", {
@@ -2818,7 +2839,7 @@ class LoopedGigaChat4(nn.Module):
                 "avg_effective_passes": float(max_passes),
             }
 
-        eos_id = int(eos_token_id if eos_token_id is not None else getattr(self.config, "eos_token_id", 2))
+        eos_ids = self._resolve_eos_ids(eos_token_id, self.config)
         eff_omega = self.cfg.loop_cd_omega if loop_cd_omega is None else float(loop_cd_omega)
         eff_adapt = self.cfg.loop_cd_adaptive if loop_cd_adaptive is None else bool(loop_cd_adaptive)
 
@@ -2901,7 +2922,7 @@ class LoopedGigaChat4(nn.Module):
 
         generated: List[int] = [cur_tok]
         finish_reason = "length"
-        if cur_tok == eos_id:
+        if cur_tok in eos_ids:
             finish_reason = "stop"
         else:
             in_think = _adv_think(in_think, cur_tok)
@@ -2949,7 +2970,7 @@ class LoopedGigaChat4(nn.Module):
                     next_tok, _ = self._sample_next_token(t_lg[0, -1, :], temperature=temperature, top_p=top_p)
 
                 generated.append(next_tok)
-                if next_tok == eos_id:
+                if next_tok in eos_ids:
                     finish_reason = "stop"
                     break
                 in_think = _adv_think(in_think, next_tok)

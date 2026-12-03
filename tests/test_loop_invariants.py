@@ -1217,3 +1217,33 @@ def test_gate_f13_audit_regression_guards() -> None:
     # 4. SGLang pre-folded v1 runtime rejects v2 configs cleanly instead of silent corruption
     with pytest.raises(NotImplementedError, match="v1 linear"):
         LoopedGigaChat4RuntimeAdapter(v2_model.cfg, {}, num_passes=3)
+
+    # 5. Left-padded batch attention_mask produces finite logits & loss (no softmax(-inf) NaN!)
+    v2_model.train()
+    ids_pad = torch.randint(3, 240, (2, 12), dtype=torch.long)
+    mask_lpad = torch.ones_like(ids_pad)
+    mask_lpad[1, :3] = 0  # left-padded query rows 0..2
+    a_p, s0_p, _, aux_p = v2_model.compute_stem(ids_pad, attention_mask=mask_lpad)
+    h_p = v2_model.forward_from_stem(a_p, s0_p, aux_p, num_passes=3, logit_slice=slice(4, -1), skip_lm_head=True)
+    loss_p = v2_model.chunked_lm_ce_loss(h_p, ids_pad[:, 5:], chunk_size=4)
+    assert torch.isfinite(loss_p), f"Left-padded batch produced non-finite loss: {loss_p}"
+    loss_p.backward()
+
+    # 6. List eos_token_id + batch_size>1 guard across all 3 decode methods
+    v2_model.eval()
+    v2_model.config.eos_token_id = [2, 255]
+    p1 = torch.tensor([[1, 10, 20, 30]], dtype=torch.long)
+    g1, _ = v2_model.generate_tokens(p1, max_new_tokens=3, num_passes=3)
+    g2, _, _ = v2_model.generate_tokens_loopspec(p1, max_new_tokens=3, num_passes=3, draft_k=2)
+    g3, _, _ = v2_model.generate_tokens_adaptive(p1, max_new_tokens=3, max_passes=3, halt_threshold=1.5)
+    assert torch.equal(g1, g2) and torch.equal(g1, g3)
+    with pytest.raises(ValueError, match="shape \\[1, S\\]"):
+        v2_model.generate_tokens(ids_pad, max_new_tokens=2, num_passes=2)
+
+    # 7. KodCode parameterized pytest test runs cleanly in grade_python_completion
+    from scripts.train_stage2_rlvr import grade_python_completion
+
+    p_raw = "<think>Handle all cases.</think>\n\n```python\ndef sq(x):\n    return x * x\n```"
+    p_test = "import pytest\nfrom solution import sq\n@pytest.mark.parametrize('x,y', [(2,4),(3,9)])\ndef test_sq(x, y):\n    assert sq(x) == y\n"
+    ok_p, r_p, _ = grade_python_completion(p_raw, p_test, require_think=True, harness="kodcode")
+    assert ok_p and r_p == "ok"
