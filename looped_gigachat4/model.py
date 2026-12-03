@@ -813,7 +813,7 @@ def _load_gigachat4_nvfp4_base(
     device: torch.device,
     core_start: int = 8,
     core_end: int = 20,
-    vram_headroom_gb: float = 8.5,
+    vram_headroom_gb: float = 10.5,
 ) -> nn.Module:
     """Zero-dependency direct loader for ``primitive-ai/GigaChat4-37B-A4B-NVFP4`` (~26 GB weights).
 
