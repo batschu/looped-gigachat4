@@ -1053,3 +1053,102 @@ def test_gate_f10_loopspec_exact_parity_and_adaptive_loopcd() -> None:
         temperature=0.8, top_p=0.9, loop_cd_omega=0.15, loop_cd_adaptive=True,
     )
     assert s_ids.shape[1] > prompt.shape[1] and s_fin in ("stop", "length") and s_stats["verify_calls"] > 0
+
+
+def test_gate_f11_decoupled_halting_head_and_lazy_batch_adaptive_decode(tmp_path: Path) -> None:
+    """Gate 11: Post-hoc frozen-adapter HaltingHead training, save/load, and adaptive decode boundary parity."""
+    from looped_gigachat4.modules import HaltingHead
+    from scripts.train_halting import train_halting_head
+
+    _, looped = _make_mini_v2_pair(seed=83, grad_checkpoint=False, loop_cd_omega=0.15)
+    _perturb_all_adapters(looped, scale=0.06, seed=41)
+
+    # Snapshot adapter params BEFORE halting training to prove 100% frozen adapter (zero readout entanglement)
+    adapter_before = {k: p.detach().clone() for k, p in looped.canonical_trainable_params().items()}
+
+    seqs = [
+        (torch.randint(3, 240, (1, 16), dtype=torch.long), slice(6, 15))
+        for _ in range(3)
+    ]
+    head = HaltingHead(hidden_size=looped.hidden_size, proj_rank=16, mlp_dim=32)
+    metrics = train_halting_head(looped, head, seqs, num_passes=3, steps=18, lr=3e-3, seed=42)
+    assert metrics["final_loss"] < metrics["initial_loss"], f"Expected HaltingHead loss descent, got {metrics}"
+
+    # Verify adapter weights were NOT modified by even 1 bit
+    for k, p in looped.canonical_trainable_params().items():
+        assert torch.equal(p.detach(), adapter_before[k]), f"Adapter param {k} mutated during post-hoc halting!"
+
+    # Save/load round-trip parity
+    h_path = tmp_path / "halting_head.safetensors"
+    head.save_checkpoint(h_path)
+    head_re = HaltingHead.load_checkpoint(h_path)
+    x1, x2 = torch.randn(1, 5, looped.hidden_size), torch.randn(1, 5, looped.hidden_size)
+    ent = torch.rand(1, 5)
+    assert torch.max(torch.abs(head(x1, x2, ent) - head_re(x1, x2, ent))).item() == 0.0
+
+    # Adaptive decode exact boundary parity (past index_topk=8 with <think> + LoopCD)
+    prompt = torch.tensor([[1, 12, 250, 20, 31, 42, 53, 64, 75, 86]], dtype=torch.long)
+    ref_t1, fin_t1 = looped.generate_tokens(prompt, max_new_tokens=10, num_passes=1, temperature=0.0)
+    ref_t3, fin_t3 = looped.generate_tokens(
+        prompt, max_new_tokens=10, num_passes=3, temperature=0.0, loop_cd_omega=0.15, loop_cd_adaptive=True
+    )
+
+    # Boundary A: halt_threshold <= 0.0 => 100% token-identical to T=1, 0 deep forward calls!
+    ad_t1, ad_fin1, st_t1 = looped.generate_tokens_adaptive(
+        prompt, max_new_tokens=10, max_passes=3, temperature=0.0,
+        loop_cd_omega=0.15, loop_cd_adaptive=True, halting_head=head_re, halt_threshold=0.0,
+    )
+    assert ad_fin1 == fin_t1 and torch.equal(ad_t1, ref_t1)
+    assert st_t1["t1_exit_rate"] == 1.0 and st_t1["deep_forward_calls"] == 0
+
+    # Boundary B: halt_threshold > 1.0 => 100% token-identical to T=3!
+    ad_t3, ad_fin3, st_t3 = looped.generate_tokens_adaptive(
+        prompt, max_new_tokens=10, max_passes=3, temperature=0.0,
+        loop_cd_omega=0.15, loop_cd_adaptive=True, halting_head=head_re, halt_threshold=1.5,
+    )
+    assert ad_fin3 == fin_t3 and torch.equal(ad_t3, ref_t3)
+    assert st_t3["t1_exit_rate"] == 0.0 and st_t3["deep_exits"] == 10
+
+    # Mixed mode (both HaltingHead AND training-free Router-Entropy early exit) with lazy-batch catch-up
+    ad_mix, fin_mix, st_mix = looped.generate_tokens_adaptive(
+        prompt, max_new_tokens=10, max_passes=3, temperature=0.0,
+        loop_cd_omega=0.15, loop_cd_adaptive=True, halting_head=head_re, halt_threshold=0.50,
+    )
+    assert ad_mix.shape == ref_t3.shape and fin_mix in ("stop", "length")
+    assert st_mix["t1_exits"] + st_mix["deep_exits"] == 10
+
+    ad_ent, fin_ent, st_ent = looped.generate_tokens_adaptive(
+        prompt, max_new_tokens=10, max_passes=3, temperature=0.0,
+        loop_cd_omega=0.15, loop_cd_adaptive=True, halting_head=None, router_entropy_threshold=0.985,
+    )
+    assert ad_ent.shape == ref_t3.shape and fin_ent in ("stop", "length")
+    assert st_ent["t1_exits"] + st_ent["deep_exits"] == 10
+
+
+def test_gate_f12_frontier_mining_and_cot_compression_rlvr() -> None:
+    """Gate 12: Stage 2 RLVR Loop-Leverage-Frontier filter & CoT-Compression reward."""
+    from scripts.train_stage2_rlvr import compute_rloo_advantages, is_in_loop_leverage_frontier
+
+    # Frontier filter keeps medium-hard problems and skips trivial 100% T=1 solves
+    assert is_in_loop_leverage_frontier(0.25, min_pass=0.0, max_pass=0.75)
+    assert is_in_loop_leverage_frontier(0.50, min_pass=0.1, max_pass=0.75)
+    assert not is_in_loop_leverage_frontier(1.0, min_pass=0.0, max_pass=0.75)
+    assert not is_in_loop_leverage_frontier(0.0, min_pass=0.1, max_pass=0.75)
+
+    # CoT-Compression rewards shorter PASSING <think> while NEVER rewarding failing short <think>
+    grp = [
+        {"T": 3, "passed": True, "finish_reason": "stop", "think_chars": 500, "require_think": True},   # 50% shorter than T=1!
+        {"T": 3, "passed": True, "finish_reason": "stop", "think_chars": 1000, "require_think": True},  # same length as T=1
+        {"T": 2, "passed": False, "finish_reason": "stop", "think_chars": 220, "require_think": True},  # short & failed -> penalized!
+    ]
+    compute_rloo_advantages(
+        grp,
+        t1_passed=True,
+        t1_pass_rate=0.25,
+        t1_think_chars=1000,
+        cot_compression_weight=0.15,
+        cot_min_chars=200,
+    )
+    assert grp[0]["reward"] > grp[1]["reward"] + 0.10, f"Expected compression bonus on grp[0], got {grp}"
+    assert grp[2]["reward"] < 0.0, f"Expected negative reward on short failed rollout, got {grp[2]}"
+    assert grp[0]["advantage"] > grp[1]["advantage"] > grp[2]["advantage"]

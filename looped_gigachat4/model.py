@@ -35,6 +35,7 @@ from .modules import (
     CoreStep,
     CrossPassMixer,
     DepthAttnRes,
+    HaltingHead,
     LoopedRouterWrapper,
     ManifoldHyperMixer,
     PassLoRALinear,
@@ -2556,5 +2557,326 @@ class LoopedGigaChat4(nn.Module):
             "accept_rate": round(total_accepted / max(1, total_drafted), 4),
             "verify_calls": verify_calls,
             "tokens_per_verify": round(max(1, len(generated) - 1) / max(1, verify_calls), 3),
+        }
+        return out_ids, finish_reason, stats
+
+    @torch.no_grad()
+    def extract_pass_trajectories(
+        self,
+        input_ids: torch.LongTensor,
+        *,
+        num_passes: int = 3,
+    ) -> Dict[str, Any]:
+        """Extract frozen multi-pass hidden trajectories & per-token MoE router telemetry.
+
+        Used by ``scripts/train_halting.py`` to train the decoupled post-hoc ``HaltingHead``
+        without ever differentiating through the frozen base or frozen looped adapter.
+        """
+        was_training = self.training
+        self.eval()
+        T = max(2, int(num_passes))
+        bsz, seq_len = int(input_ids.shape[0]), int(input_ids.shape[1])
+        device = input_ids.device
+        try:
+            anchor, s0, _, aux_ctx = self.compute_stem(input_ids, capture_router_stats=True)
+            p0_r = aux_ctx.get("pass0_router") or {}
+            p0_topks = p0_r.get("topks") or []
+            p0_ents = p0_r.get("ents") or []
+
+            def _mean_token_ent(ent_list: List[Optional[torch.Tensor]]) -> torch.Tensor:
+                valid = [e.float().reshape(bsz, seq_len) for e in ent_list if e is not None]
+                if not valid:
+                    return torch.zeros((bsz, seq_len), dtype=torch.float32, device=device)
+                return torch.stack(valid, dim=0).mean(dim=0)
+
+            def _mean_token_jacc(
+                prev_topks: List[Optional[torch.Tensor]],
+                cur_topks: List[Optional[torch.Tensor]],
+            ) -> torch.Tensor:
+                valid = [
+                    compute_router_jaccard(a, b).reshape(bsz, seq_len)
+                    for a, b in zip(prev_topks, cur_topks)
+                    if a is not None and b is not None and a.shape == b.shape
+                ]
+                if not valid:
+                    return torch.zeros((bsz, seq_len), dtype=torch.float32, device=device)
+                return torch.stack(valid, dim=0).mean(dim=0)
+
+            core_outs: List[torch.Tensor] = [s0]
+            router_entropies: List[torch.Tensor] = [_mean_token_ent(p0_ents)]
+            router_jaccards: List[torch.Tensor] = [torch.zeros((bsz, seq_len), dtype=torch.float32, device=device)]
+
+            history: List[torch.Tensor] = [anchor, s0]
+            streams = self.mhc_mixer.init_streams(anchor, s0) if self.mhc_mixer is not None else None
+            prev_topks = p0_topks
+            cur = s0
+
+            if self._core_routers:
+                self._set_router_capture(True, keep_probs_grad=False)
+            try:
+                for p in range(1, T):
+                    cur, _, streams, _ = self._run_extra_core_pass(
+                        anchor,
+                        cur,
+                        pass_num=p,
+                        num_passes=T,
+                        aux_ctx=aux_ctx,
+                        history=history,
+                        streams=streams,
+                        use_checkpoint=False,
+                        return_router_probs=False,
+                    )
+                    core_outs.append(cur)
+                    history.append(cur)
+                    p_topks, _, p_ents = self._snapshot_core_router_telemetry()
+                    router_entropies.append(_mean_token_ent(p_ents))
+                    router_jaccards.append(_mean_token_jacc(prev_topks, p_topks))
+                    prev_topks = p_topks
+            finally:
+                if self._core_routers:
+                    self._set_router_capture(False)
+
+            return {
+                "anchor": anchor,
+                "core_outs": core_outs,
+                "router_entropies": router_entropies,
+                "router_jaccards": router_jaccards,
+                "aux_ctx": aux_ctx,
+            }
+        finally:
+            if was_training:
+                self.train()
+
+    @torch.no_grad()
+    def _run_pass0_cached_step(
+        self,
+        input_ids: torch.LongTensor,
+        cache: LoopedGigaChat4DynamicCache,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Dict[str, Any]]:
+        """Run Prelude + Pass-0 Core on ``cache`` (with router entropy telemetry, BEFORE Coda/lm_head)."""
+        cache.set_pass(0)
+        h = self.base.model.embed_tokens(input_ids)
+        causal_mask, padding_mask, position_ids, cache_position, pos_emb = self._build_masks_and_positions(
+            h, attention_mask=None, past_key_values=cache
+        )
+        self._set_core_lora_active(False)
+        self._set_coda_lora_active(False)
+        if self._core_routers:
+            self._set_router_capture(True, keep_probs_grad=False)
+        try:
+            for lid in range(0, self.cfg.core_start):
+                h = self._run_layer(
+                    self.base.model.layers[lid], h, causal_mask, padding_mask, position_ids, cache, cache_position, pos_emb
+                )
+            anchor = h
+            s0 = anchor
+            for lid in range(self.cfg.core_start, self.cfg.core_end):
+                s0 = self._run_layer(
+                    self.base.model.layers[lid], s0, causal_mask, padding_mask, position_ids, cache, cache_position, pos_emb
+                )
+            _, _, p0_ents = self._snapshot_core_router_telemetry()
+            bsz, seq_len = int(input_ids.shape[0]), int(input_ids.shape[1])
+            valid_e = [e.float().reshape(bsz, seq_len) for e in p0_ents if e is not None]
+            mean_ent = (
+                torch.stack(valid_e, dim=0).mean(dim=0)
+                if valid_e
+                else torch.zeros((bsz, seq_len), dtype=torch.float32, device=input_ids.device)
+            )
+        finally:
+            if self._core_routers:
+                self._set_router_capture(False)
+            self._set_core_lora_active(True)
+            self._set_coda_lora_active(True)
+
+        aux_ctx = {
+            "causal_mask": causal_mask,
+            "padding_mask": padding_mask,
+            "position_ids": position_ids,
+            "cache_position": cache_position,
+            "position_embeddings": pos_emb,
+        }
+        return anchor, s0, mean_ent, aux_ctx
+
+    @torch.no_grad()
+    def generate_tokens_adaptive(
+        self,
+        input_ids: torch.LongTensor,
+        *,
+        max_new_tokens: int = 256,
+        max_passes: int = 3,
+        temperature: float = 0.0,
+        top_p: float = 0.95,
+        eos_token_id: Optional[int] = None,
+        loop_cd_omega: Optional[float] = None,
+        loop_cd_adaptive: Optional[bool] = None,
+        halting_head: Optional[HaltingHead] = None,
+        halt_threshold: float = 0.70,
+        router_entropy_threshold: float = 0.45,
+    ) -> Tuple[torch.LongTensor, str, Dict[str, Any]]:
+        """Adaptive-depth decode with Lazy-Batch Catch-Up (Priority 5).
+
+        Easy tokens halt at ``T = 1`` via either a post-hoc ``HaltingHead`` (zero ``lm_head``
+        cost before deciding!) or training-free MoE Router-Entropy gating. Skipped tokens are
+        buffered and caught up into the ``max_passes`` hybrid GDN+DSA-MLA cache in ONE parallel
+        batch only when a hard reasoning token requests full depth — preserving 100% exact
+        hybrid cache states with zero sequence-length desync.
+
+        Boundary guarantees:
+          - ``halt_threshold > 1.0`` (or ``router_entropy_threshold < 0`` when no head):
+            always runs ``max_passes`` (100% token-identical to ``generate_tokens(num_passes=max_passes)``).
+          - ``halt_threshold <= 0.0`` (or ``router_entropy_threshold >= 1.0`` when no head):
+            always halts at ``T = 1`` (100% token-identical to ``generate_tokens(num_passes=1)``).
+        """
+        self.eval()
+        if halting_head is not None:
+            halting_head.eval()
+
+        device = input_ids.device
+        eos_id = int(eos_token_id if eos_token_id is not None else getattr(self.config, "eos_token_id", 2))
+        eff_omega = self.cfg.loop_cd_omega if loop_cd_omega is None else float(loop_cd_omega)
+        eff_adapt = self.cfg.loop_cd_adaptive if loop_cd_adaptive is None else bool(loop_cd_adaptive)
+
+        def _adv_think(state: bool, tok: int) -> bool:
+            if tok == self.cfg.think_start_id:
+                return True
+            if tok == self.cfg.think_end_id:
+                return False
+            return state
+
+        def _should_halt(anchor_t: torch.Tensor, s0_t: torch.Tensor, ent_t: torch.Tensor) -> bool:
+            if max_passes <= 1:
+                return True
+            if halting_head is not None:
+                if halt_threshold <= 0.0:
+                    return True
+                if halt_threshold > 1.0:
+                    return False
+                z0 = torch.zeros_like(ent_t)
+                h_logit = halting_head(s0_t, anchor_t, router_entropy=ent_t, router_jaccard=z0, pass_frac=0.0)
+                prob = float(torch.sigmoid(h_logit[0, -1]).item())
+                return prob >= float(halt_threshold)
+            # Training-free Router-Entropy Early Exit
+            if router_entropy_threshold >= 1.0:
+                return True
+            if router_entropy_threshold < 0.0:
+                return False
+            return float(ent_t[0, -1].item()) <= float(router_entropy_threshold)
+
+        in_think = False
+        for tok in input_ids[0].tolist():
+            in_think = _adv_think(in_think, tok)
+
+        t_mask_pref = (
+            compute_thinking_token_mask(input_ids, self.cfg.think_start_id, self.cfg.think_end_id)
+            if (eff_omega != 0.0 and self.cfg.loop_cd_thinking)
+            else None
+        )
+
+        # Prefill T=1 draft cache (captures Pass-0 kinematics before Coda)
+        draft_cache = self.make_loop_cache(num_passes=1)
+        anchor_p, s0_p, ent_p, aux_p = self._run_pass0_cached_step(input_ids, draft_cache)
+        d_logits_p = self.head_from_core(
+            s0_p, aux_p, ablate_coda_lora=True, apply_bridge=False, past_key_values=draft_cache
+        )
+
+        # Lazy-initialize target_cache only if/when a deep pass is actually requested!
+        target_cache: Optional[LoopedGigaChat4DynamicCache] = None
+        pending_toks: List[int] = []
+        pending_think: List[bool] = []
+        t1_exits = 0
+        deep_exits = 0
+        deep_calls = 0
+
+        def _ensure_target_prefilled() -> torch.Tensor:
+            nonlocal target_cache, deep_calls
+            if target_cache is None:
+                target_cache = self.make_loop_cache(num_passes=max_passes)
+                deep_calls += 1
+                t_lg, target_cache = self.forward(
+                    input_ids,
+                    num_passes=max_passes,
+                    past_key_values=target_cache,
+                    use_cache=True,
+                    loop_cd_omega=eff_omega,
+                    loop_cd_adaptive=eff_adapt,
+                    thinking_mask=t_mask_pref,
+                )
+                return t_lg
+            raise RuntimeError("target_cache already initialized")
+
+        # Token 0 decision
+        if _should_halt(anchor_p[:, -1:, :], s0_p[:, -1:, :], ent_p[:, -1:]):
+            t1_exits += 1
+            cur_tok, _ = self._sample_next_token(d_logits_p[0, -1, :], temperature=temperature, top_p=top_p)
+        else:
+            deep_exits += 1
+            t_lg0 = _ensure_target_prefilled()
+            cur_tok, _ = self._sample_next_token(t_lg0[0, -1, :], temperature=temperature, top_p=top_p)
+
+        generated: List[int] = [cur_tok]
+        finish_reason = "length"
+        if cur_tok == eos_id:
+            finish_reason = "stop"
+        else:
+            in_think = _adv_think(in_think, cur_tok)
+            for _ in range(max_new_tokens - 1):
+                tok_t = torch.tensor([[cur_tok]], dtype=torch.long, device=device)
+                anchor_s, s0_s, ent_s, aux_s = self._run_pass0_cached_step(tok_t, draft_cache)
+                halt_now = _should_halt(anchor_s, s0_s, ent_s)
+
+                if halt_now:
+                    t1_exits += 1
+                    d_lg = self.head_from_core(
+                        s0_s, aux_s, ablate_coda_lora=True, apply_bridge=False, past_key_values=draft_cache
+                    )
+                    next_tok, _ = self._sample_next_token(d_lg[0, -1, :], temperature=temperature, top_p=top_p)
+                    pending_toks.append(cur_tok)
+                    pending_think.append(in_think)
+                else:
+                    deep_exits += 1
+                    # Keep draft_cache Coda synced without invoking lm_head!
+                    _ = self.head_from_core(
+                        s0_s, aux_s, ablate_coda_lora=True, apply_bridge=False, skip_lm_head=True, past_key_values=draft_cache
+                    )
+                    if target_cache is None:
+                        _ = _ensure_target_prefilled()
+                    batch_toks = pending_toks + [cur_tok]
+                    batch_think = pending_think + [in_think]
+                    pending_toks.clear()
+                    pending_think.clear()
+                    blk_t = torch.tensor([batch_toks], dtype=torch.long, device=device)
+                    blk_mask = (
+                        torch.tensor([batch_think], dtype=torch.bool, device=device)
+                        if (eff_omega != 0.0 and self.cfg.loop_cd_thinking)
+                        else None
+                    )
+                    deep_calls += 1
+                    t_lg, target_cache = self.forward(
+                        blk_t,
+                        num_passes=max_passes,
+                        past_key_values=target_cache,
+                        use_cache=True,
+                        loop_cd_omega=eff_omega,
+                        loop_cd_adaptive=eff_adapt,
+                        thinking_mask=blk_mask,
+                    )
+                    next_tok, _ = self._sample_next_token(t_lg[0, -1, :], temperature=temperature, top_p=top_p)
+
+                generated.append(next_tok)
+                if next_tok == eos_id:
+                    finish_reason = "stop"
+                    break
+                in_think = _adv_think(in_think, next_tok)
+                cur_tok = next_tok
+
+        out_ids = torch.cat([input_ids, torch.tensor([generated], dtype=torch.long, device=device)], dim=1) if generated else input_ids
+        total_toks = max(1, len(generated))
+        avg_passes = (1.0 * t1_exits + float(max_passes) * deep_exits) / float(total_toks)
+        stats = {
+            "t1_exits": t1_exits,
+            "deep_exits": deep_exits,
+            "deep_forward_calls": deep_calls,
+            "t1_exit_rate": round(t1_exits / float(total_toks), 4),
+            "avg_effective_passes": round(avg_passes, 3),
         }
         return out_ids, finish_reason, stats

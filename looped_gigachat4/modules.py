@@ -826,6 +826,117 @@ def compute_router_jaccard(idx_a: torch.Tensor, idx_b: torch.Tensor) -> torch.Te
     return inter / union
 
 
+class HaltingHead(nn.Module):
+    """Decoupled post-hoc Router-Entropy + Trajectory-Velocity Halting Head (Priority 5).
+
+    Trained strictly post-hoc with BOTH frozen base model AND frozen looped adapter
+    (zero readout entanglement; see *Adaptive Depth in Looped Transformers*, 2026 and
+    *Learning When to Invoke the Head*, 2026).
+
+    Predicts per-token probability ``p_halt in (0, 1)`` that exiting at pass ``p``
+    already matches the final ``T_max`` prediction — WITHOUT ever invoking the
+    expensive 128k-vocab ``lm_head``!
+
+    Inputs:
+      - ``h_cur``  ``[B, S, D]``: core output at pass ``p``
+      - ``h_prev`` ``[B, S, D]``: anchor (at ``p = 0``) or core output at ``p - 1``
+      - ``router_entropy`` ``[B, S]``: mean normalized MoE router entropy across core layers
+      - ``router_jaccard`` ``[B, S]``: mean pass-to-pass top-K expert stability (0 at ``p = 0``)
+      - ``pass_frac`` (float in ``[0, 1]``): normalized current pass index ``p / max(1, T_max - 1)``
+    """
+
+    def __init__(
+        self,
+        hidden_size: int,
+        proj_rank: int = 64,
+        mlp_dim: int = 128,
+        eps: float = 1e-6,
+    ) -> None:
+        super().__init__()
+        self.hidden_size = int(hidden_size)
+        self.proj_rank = min(int(proj_rank), self.hidden_size)
+        self.mlp_dim = int(mlp_dim)
+        self.eps = float(eps)
+
+        self.norm_h = RMSNormFP32(self.hidden_size, eps=eps)
+        self.norm_d = RMSNormFP32(self.hidden_size, eps=eps)
+        self.proj_h = nn.Linear(self.hidden_size, self.proj_rank, bias=False)
+        self.proj_d = nn.Linear(self.hidden_size, self.proj_rank, bias=False)
+        # 2 * proj_rank + 4 scalar kinematics [rel_vel, router_entropy, router_jaccard, pass_frac]
+        self.fc1 = nn.Linear(self.proj_rank * 2 + 4, self.mlp_dim)
+        self.fc2 = nn.Linear(self.mlp_dim, 1)
+
+    def forward(
+        self,
+        h_cur: torch.Tensor,
+        h_prev: torch.Tensor,
+        router_entropy: Optional[torch.Tensor] = None,
+        router_jaccard: Optional[torch.Tensor] = None,
+        pass_frac: float = 0.0,
+    ) -> torch.Tensor:
+        """Return halting logits of shape ``[B, S]`` in FP32."""
+        hf = h_cur.float()
+        pf = h_prev.float()
+        diff = hf - pf
+        rel_vel = torch.linalg.norm(diff, dim=-1, keepdim=True) / (
+            torch.linalg.norm(hf, dim=-1, keepdim=True) + self.eps
+        )
+        bsz, seq_len, _ = hf.shape
+        if router_entropy is None:
+            ent = torch.zeros((bsz, seq_len, 1), dtype=torch.float32, device=hf.device)
+        else:
+            ent = router_entropy.float().reshape(bsz, seq_len, 1)
+        if router_jaccard is None:
+            jacc = torch.zeros((bsz, seq_len, 1), dtype=torch.float32, device=hf.device)
+        else:
+            jacc = router_jaccard.float().reshape(bsz, seq_len, 1)
+        pfrac = torch.full((bsz, seq_len, 1), float(pass_frac), dtype=torch.float32, device=hf.device)
+
+        zh = self.proj_h(self.norm_h(hf))
+        zd = self.proj_d(self.norm_d(diff))
+        feat = torch.cat([zh, zd, rel_vel, ent, jacc, pfrac], dim=-1)
+        logits = self.fc2(F.silu(self.fc1(feat))).squeeze(-1)
+        return logits
+
+    def save_checkpoint(self, path) -> None:
+        import json
+        from pathlib import Path
+        from safetensors.torch import save_file as save_st
+
+        out_p = Path(path)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        tensors = {k: v.detach().to(device="cpu", dtype=torch.float32).contiguous() for k, v in self.state_dict().items()}
+        save_st(tensors, str(out_p))
+        meta = {
+            "type": "halting_head",
+            "hidden_size": self.hidden_size,
+            "proj_rank": self.proj_rank,
+            "mlp_dim": self.mlp_dim,
+            "eps": self.eps,
+        }
+        out_p.with_suffix(".json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+
+    @classmethod
+    def load_checkpoint(cls, path, device: Optional[torch.device] = None) -> "HaltingHead":
+        import json
+        from pathlib import Path
+        from safetensors.torch import load_file as load_st
+
+        in_p = Path(path)
+        meta = json.loads(in_p.with_suffix(".json").read_text(encoding="utf-8"))
+        head = cls(
+            hidden_size=int(meta["hidden_size"]),
+            proj_rank=int(meta["proj_rank"]),
+            mlp_dim=int(meta["mlp_dim"]),
+            eps=float(meta.get("eps", 1e-6)),
+        )
+        tensors = load_st(str(in_p), device="cpu")
+        head.load_state_dict(tensors, strict=True)
+        if device is not None:
+            head = head.to(device=device)
+        return head
+
+
 def apply_loop_cd_hidden(
     m_final: torch.Tensor,
     m_ref: torch.Tensor,

@@ -151,16 +151,43 @@ def _grade_worker(payload: Tuple[int, str, str, bool]) -> Tuple[int, bool, str, 
     return idx, ok, reason, tc
 
 
-def compute_rloo_advantages(rollouts: List[Dict[str, Any]], t1_passed: bool) -> List[Dict[str, Any]]:
-    """Compute exact Qwen/loopedqwen RLOO advantages with depth-contrastive bonus."""
+def compute_rloo_advantages(
+    rollouts: List[Dict[str, Any]],
+    t1_passed: bool,
+    *,
+    t1_pass_rate: Optional[float] = None,
+    t1_think_chars: int = 0,
+    cot_compression_weight: float = 0.0,
+    cot_min_chars: int = 200,
+) -> List[Dict[str, Any]]:
+    """Compute RLOO advantages with smooth depth-contrastive bonus & Priority-5B CoT compression reward.
+
+    Reward terms per rollout ``r``:
+      - ``+1.00`` unit-test pass
+      - ``+0.30 * (1 - t1_pass_rate)`` depth-contrastive bonus when ``T >= 2`` solves what ``T = 1`` fails
+      - ``+0.08`` clean stop bonus
+      - ``+cot_compression_weight * min(1.0, 2 * saved_frac)`` when ``r`` passes with shorter
+        ``<think>`` than ``T = 1`` (while staying above ``cot_min_chars`` to prevent collapse!)
+      - ``-0.25`` premature-``<think>`` collapse penalty (<350 chars & failed)
+    """
+    eff_t1_rate = (1.0 if t1_passed else 0.0) if t1_pass_rate is None else max(0.0, min(1.0, float(t1_pass_rate)))
     rewards: List[float] = []
     for r in rollouts:
         rew = 1.0 if r["passed"] else 0.0
-        if r["passed"] and not t1_passed:
-            rew += 0.30  # depth-contrastive bonus: T>=2 solved what T=1 failed!
+        if r["passed"] and eff_t1_rate < 1.0:
+            rew += 0.30 * (1.0 - eff_t1_rate)
         if r["passed"] and r.get("finish_reason") == "stop":
             rew += 0.08
-        if (not r["passed"]) and r.get("think_chars", 0) < 350 and r.get("require_think", True):
+        tc = int(r.get("think_chars", 0))
+        if (
+            r["passed"]
+            and float(cot_compression_weight) > 0.0
+            and int(t1_think_chars) > int(cot_min_chars)
+            and int(cot_min_chars) <= tc < int(t1_think_chars)
+        ):
+            saved_frac = min(0.5, float(t1_think_chars - tc) / float(t1_think_chars))
+            rew += float(cot_compression_weight) * (2.0 * saved_frac)
+        if (not r["passed"]) and tc < 350 and r.get("require_think", True):
             rew -= 0.25
         r["reward"] = round(rew, 4)
         rewards.append(rew)
@@ -176,6 +203,17 @@ def compute_rloo_advantages(rollouts: List[Dict[str, Any]], t1_passed: bool) -> 
         loo_mean = (total - rewards[i]) / float(n - 1)
         r["advantage"] = round(rewards[i] - loo_mean, 5)
     return rollouts
+
+
+def is_in_loop_leverage_frontier(
+    t1_pass_rate: float,
+    *,
+    min_pass: float = 0.0,
+    max_pass: float = 0.75,
+) -> bool:
+    """Return True iff ``T = 1`` pass rate lies inside the Loop-Leverage Frontier."""
+    r = float(t1_pass_rate)
+    return float(min_pass) <= r <= float(max_pass)
 
 
 def _mirror(src: Path, backup_dir: Optional[Path]) -> None:
@@ -307,6 +345,12 @@ def main() -> None:
     ap.add_argument("--ret-frac", type=float, default=0.20)
     ap.add_argument("--clip-eps", type=float, default=0.20)
     ap.add_argument("--beta-anchor", type=float, default=0.04)
+    # Priority 5B: Loop-Leverage-Frontier Mining & Latent CoT-Compression Reward
+    ap.add_argument("--frontier-k", type=int, default=1, help="T=1 baseline rollouts per problem (1=greedy, >1=sampled frontier mining)")
+    ap.add_argument("--frontier-min-pass", type=float, default=0.0, help="Skip problems with T=1 pass_rate below this floor")
+    ap.add_argument("--frontier-max-pass", type=float, default=1.0, help="Skip trivial problems with T=1 pass_rate above this ceiling (e.g. 0.75)")
+    ap.add_argument("--cot-compression-weight", type=float, default=0.0, help="Reward bonus for solving with shorter <think> than T=1 (e.g. 0.15)")
+    ap.add_argument("--cot-min-chars", type=int, default=200, help="Minimum healthy <think> chars to qualify for compression bonus")
     ap.add_argument("--out", default="runs/stage2_rlvr")
     ap.add_argument("--backup-dir", default=None)
     ap.add_argument("--ckpt-every", type=int, default=50)
@@ -387,12 +431,33 @@ def main() -> None:
             pref_c = prob.get("prefix_code", "")
             ep = prob.get("entry_point", "")
 
-            # T=1 baseline (greedy) to determine depth-contrastive bonus eligibility
-            out_t1, _ = model.generate_tokens(inp, max_new_tokens=args.max_new_tokens, num_passes=1, temperature=0.0)
-            t1_txt = tok.decode(out_t1[0, inp.shape[1] :], skip_special_tokens=False)
-            t1_ok, _, _ = grade_python_completion(
-                t1_txt, t_code, require_think=True, harness=h_kind, prefix_code=pref_c, entry_point=ep
-            )
+            # T=1 baseline (1 greedy rollout or frontier_k sampled rollouts for Loop-Leverage-Frontier mining)
+            f_k = max(1, int(args.frontier_k))
+            t1_passes = 0
+            t1_think_list: List[int] = []
+            for k_i in range(f_k):
+                t1_temp = 0.0 if f_k == 1 else args.temperature
+                out_t1, _ = model.generate_tokens(inp, max_new_tokens=args.max_new_tokens, num_passes=1, temperature=t1_temp, top_p=0.95)
+                t1_txt = tok.decode(out_t1[0, inp.shape[1] :], skip_special_tokens=False)
+                ok_k, _, tc_k = grade_python_completion(
+                    t1_txt, t_code, require_think=True, harness=h_kind, prefix_code=pref_c, entry_point=ep
+                )
+                t1_passes += int(ok_k)
+                if tc_k > 0:
+                    t1_think_list.append(tc_k)
+            t1_pass_rate = float(t1_passes) / float(f_k)
+            t1_ok = t1_passes > 0
+            t1_mean_think = int(sum(t1_think_list) / len(t1_think_list)) if t1_think_list else 0
+
+            if not is_in_loop_leverage_frontier(
+                t1_pass_rate, min_pass=args.frontier_min_pass, max_pass=args.frontier_max_pass
+            ):
+                print(
+                    f"[rollout {idx+1}/{len(problems)}] SKIPPED outside frontier "
+                    f"(T1 pass_rate={t1_pass_rate:.2f} not in [{args.frontier_min_pass:.2f}, {args.frontier_max_pass:.2f}])",
+                    flush=True,
+                )
+                continue
 
             # G on-policy rollouts split across T=2 and T=3
             group_items: List[Dict[str, Any]] = []
@@ -416,10 +481,19 @@ def main() -> None:
                         "reason": reason,
                         "finish_reason": finish,
                         "think_chars": think_chars,
+                        "t1_pass_rate": round(t1_pass_rate, 3),
+                        "t1_think_chars": t1_mean_think,
                         "require_think": True,
                     }
                 )
-            compute_rloo_advantages(group_items, t1_passed=t1_ok)
+            compute_rloo_advantages(
+                group_items,
+                t1_passed=t1_ok,
+                t1_pass_rate=t1_pass_rate,
+                t1_think_chars=t1_mean_think,
+                cot_compression_weight=args.cot_compression_weight,
+                cot_min_chars=args.cot_min_chars,
+            )
             # Keep only groups with non-zero reward variance (skip degenerate all-0 / all-1 groups)
             if any(abs(g["advantage"]) > 1e-4 for g in group_items):
                 all_rows.extend(group_items)

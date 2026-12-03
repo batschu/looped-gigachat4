@@ -33,6 +33,10 @@ Entwickelt auf Basis der exakten Invarianten aus [`jasontitus/loopedqwen`](https
      - **Depth-Wise Attention Residuals (`DepthAttnRes`, `--depth-attn`):** Block-Bank-Attention über alle vorigen Passes `[anchor, s_0, ..., s_{p-1}]`.
      - **Manifold-Constrained Multi-Stream Mixing (`ManifoldHyperMixer` / `mHC`, `--mhc-streams 2`):** Sinkhorn-Knopp-Projektion aufs Birkhoff-Polytop (doppelt-stochastisch, Spektralnorm $\le 1$) für nicht-explodierende Extrapolation auf tiefe `T`.
      - **Disentangled / Relay Pass-LoRA (`--pass-lora-rank 4`):** Orthogonale pass-spezifische LoRA-Unterräume pro Pass.
+  5. **Post-Hoc Router-Entropy Halting & Frontier RLVR (Priorität 5):**
+     - **Entkoppelter `HaltingHead` + `scripts/train_halting.py`:** Wird strikt post-hoc bei eingefrorenem Basismodell *und* eingefrorenem Looped-Adapter trainiert (kein Readout-Entanglement!) — nutzt Hidden-Velocity + MoE-Router-Entropie + Expert-Jaccard-Stabilität **ohne `128k`-`lm_head`-Aufruf**.
+     - **Lazy-Batch Catch-Up Adaptive Decode (`generate_tokens_adaptive`):** Einfache Tokens laufen nur auf `T=1`; erst bei einem schweren Denk-Token holt der `T_max`-Cache alle übersprungenen Tokens in **einem parallelen Batch** nach (100 % exakte GDN- & DSA-MLA-Caches, unterstützt gelernten `HaltingHead` oder trainingsfreies Router-Entropy-Early-Exit!).
+     - **Loop-Leverage-Frontier-Mining & CoT-Compression-Reward (`scripts/train_stage2_rlvr.py`):** Filtert triviale `100 %`-`T=1`-Aufgaben heraus (`--frontier-k 4 --frontier-max-pass 0.75`) und belohnt korrekte `T>=2`-Lösungen mit kürzerem `<think>` (`--cot-compression-weight 0.15`).
 
 ---
 
@@ -58,6 +62,23 @@ python scripts/eval_looped.py \
   --model primitive-ai/GigaChat4-37B-A4B-NVFP4 \
   --adapter runs/v2_stage1a_2k/ckpt_600.safetensors \
   --passes 1,2,3 --loopspec --draft-k 4 --loop-cd-omega 0.15 --loop-cd-adaptive
+
+# 5. Post-Hoc Router-Entropy Halting Head + Frontier RLVR (Priorität 5)
+python scripts/train_halting.py \
+  --model primitive-ai/GigaChat4-37B-A4B-NVFP4 \
+  --adapter runs/v2_stage1a_2k/ckpt_600.safetensors \
+  --out runs/halting/halting_head.safetensors
+
+python scripts/eval_looped.py \
+  --model primitive-ai/GigaChat4-37B-A4B-NVFP4 \
+  --adapter runs/v2_stage1a_2k/ckpt_600.safetensors \
+  --passes 1,3 --adaptive-halt --halting-head runs/halting/halting_head.safetensors --halt-threshold 0.70
+
+python scripts/train_stage2_rlvr.py \
+  --model primitive-ai/GigaChat4-37B-A4B-NVFP4 \
+  --stage1-ckpt runs/v2_stage1a_2k/ckpt_600.safetensors \
+  --rlvr-pool data/stage1_v2/rlvr_pool.jsonl \
+  --frontier-k 4 --frontier-max-pass 0.75 --cot-compression-weight 0.15
 ```
 
 ## Colab-Notebooks

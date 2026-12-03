@@ -27,6 +27,7 @@ from looped_gigachat4.config import GIGACHAT4_DEFAULT_MODEL_BF16, GigaChat4LoopC
 from looped_gigachat4.data import build_verified_coding_split
 from looped_gigachat4.mini_gigachat4 import MiniGigaChat4Config, MiniGigaChat4ForCausalLM
 from looped_gigachat4.model import LoopedGigaChat4, load_gigachat4_base
+from looped_gigachat4.modules import HaltingHead
 from scripts.train_stage2_rlvr import grade_python_completion
 
 
@@ -42,6 +43,10 @@ def main() -> None:
     ap.add_argument("--loop-cd-adaptive", action="store_true", help="Enable velocity-adaptive LoopCD-Hidden (v2)")
     ap.add_argument("--loopspec", action="store_true", help="Use Self-Speculative LoopSpec (T=1 draft -> T verify)")
     ap.add_argument("--draft-k", type=int, default=4, help="Draft block length K for LoopSpec")
+    ap.add_argument("--adaptive-halt", action="store_true", help="Use Priority-5 adaptive halting with Lazy-Batch Catch-Up")
+    ap.add_argument("--halting-head", default=None, help="Path to post-hoc trained halting_head.safetensors (optional; else Router-Entropy gate)")
+    ap.add_argument("--halt-threshold", type=float, default=0.70, help="HaltingHead probability threshold for T=1 early exit")
+    ap.add_argument("--router-entropy-threshold", type=float, default=0.45, help="Training-free MoE router entropy ceiling for T=1 early exit")
     ap.add_argument("--n-items", type=int, default=20)
     ap.add_argument("--max-new-tokens", type=int, default=2048)
     ap.add_argument("--reasoning", action=argparse.BooleanOptionalAction, default=True)
@@ -90,12 +95,31 @@ def main() -> None:
         if args.adapter:
             model.load_adapters(args.adapter, strict=False)
         model.eval()
+        h_head = HaltingHead.load_checkpoint(args.halting_head) if args.halting_head else None
         inp = torch.tensor([[1, 12, 250, 44, 55, 66]], dtype=torch.long)
         summary: Dict[str, Any] = {}
         for T in pass_list:
             omega = args.loop_cd_omega if T >= 3 else 0.0
             t0 = time.time()
-            if args.loopspec and T >= 2:
+            if args.adaptive_halt and T >= 2:
+                gen, fin, ad_stats = model.generate_tokens_adaptive(
+                    inp,
+                    max_new_tokens=8,
+                    max_passes=T,
+                    temperature=0.0,
+                    loop_cd_omega=omega,
+                    loop_cd_adaptive=args.loop_cd_adaptive,
+                    halting_head=h_head,
+                    halt_threshold=args.halt_threshold,
+                    router_entropy_threshold=args.router_entropy_threshold,
+                )
+                summary[f"T={T}_adaptive"] = {
+                    "new_tokens": int(gen.shape[1] - inp.shape[1]),
+                    "finish": fin,
+                    "sec": round(time.time() - t0, 3),
+                    **ad_stats,
+                }
+            elif args.loopspec and T >= 2:
                 gen, fin, ls_stats = model.generate_tokens_loopspec(
                     inp,
                     max_new_tokens=8,
@@ -148,17 +172,21 @@ def main() -> None:
     if args.adapter:
         model.load_adapters(args.adapter, strict=False)
     model.eval()
+    h_head = HaltingHead.load_checkpoint(args.halting_head, device=device) if args.halting_head else None
 
     items = build_verified_coding_split(n=args.n_items, seed=args.seed)
     results: Dict[str, Any] = {}
 
     for T in pass_list:
         omega = args.loop_cd_omega if T >= 3 else 0.0
-        use_ls = bool(args.loopspec and T >= 2)
+        use_ad = bool(args.adaptive_halt and T >= 2)
+        use_ls = bool((not use_ad) and args.loopspec and T >= 2)
         tag = f"T{T}_cd{omega:.2f}" if omega > 0 else f"T{T}"
         if args.loop_cd_adaptive and omega > 0:
             tag += "_adapt"
-        if use_ls:
+        if use_ad:
+            tag += "_halting"
+        elif use_ls:
             tag += f"_loopspecK{args.draft_k}"
         passed_n = 0
         total_toks = 0
@@ -166,6 +194,8 @@ def main() -> None:
         ls_drafted = 0
         ls_accepted = 0
         ls_verifies = 0
+        ad_t1_exits = 0
+        ad_deep_exits = 0
         t_start = time.time()
         per_item: List[Dict[str, Any]] = []
 
@@ -179,7 +209,21 @@ def main() -> None:
             if hasattr(pids, "input_ids"):
                 pids = pids["input_ids"]
             inp = torch.tensor([list(pids)], dtype=torch.long, device=device)
-            if use_ls:
+            if use_ad:
+                out_ids, finish, ad_st = model.generate_tokens_adaptive(
+                    inp,
+                    max_new_tokens=args.max_new_tokens,
+                    max_passes=T,
+                    temperature=0.0,
+                    loop_cd_omega=omega,
+                    loop_cd_adaptive=args.loop_cd_adaptive,
+                    halting_head=h_head,
+                    halt_threshold=args.halt_threshold,
+                    router_entropy_threshold=args.router_entropy_threshold,
+                )
+                ad_t1_exits += ad_st["t1_exits"]
+                ad_deep_exits += ad_st["deep_exits"]
+            elif use_ls:
                 out_ids, finish, ls_st = model.generate_tokens_loopspec(
                     inp,
                     max_new_tokens=args.max_new_tokens,
@@ -219,7 +263,11 @@ def main() -> None:
             "caps": caps,
             "wall_sec": round(wall, 1),
         }
-        if use_ls:
+        if use_ad:
+            tot_ex = max(1, ad_t1_exits + ad_deep_exits)
+            res_entry["adaptive_t1_exit_rate"] = round(ad_t1_exits / float(tot_ex), 4)
+            res_entry["adaptive_avg_passes"] = round((ad_t1_exits + T * ad_deep_exits) / float(tot_ex), 3)
+        elif use_ls:
             res_entry["loopspec_accept_rate"] = round(ls_accepted / max(1, ls_drafted), 4)
             res_entry["loopspec_tokens_per_verify"] = round(total_toks / max(1, ls_verifies), 3)
         results[tag] = res_entry
