@@ -2014,6 +2014,8 @@ class LoopedGigaChat4(nn.Module):
         truncate_bptt_passes: Optional[int] = None,
     ):
         """Run passes ``p = 1..T-1`` + Coda starting from ``(anchor, s0)``."""
+        # Release any prior step's router telemetry tensors immediately so autograd graphs are never held across steps!
+        self.last_router_telemetry = {}
         T = int(num_passes) if num_passes is not None else int(self.cfg.num_passes)
         use_ckpt = bool(self.training and self.cfg.grad_checkpoint and past_key_values is None)
         cap_list = list(capture_layers) if capture_layers else None

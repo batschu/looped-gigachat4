@@ -695,6 +695,8 @@ def main() -> None:
                         step_rjaccs.append(float(rt["mean_jaccard"]))
                     if rt.get("per_pass_entropy"):
                         step_rents.append(float(rt["per_pass_entropy"][-1]))
+                    del rt
+                    model.last_router_telemetry = {}
 
                 (total_loss * inv_micro).backward()
 
