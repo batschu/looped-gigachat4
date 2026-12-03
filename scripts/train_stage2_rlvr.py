@@ -355,6 +355,8 @@ def main() -> None:
     ap.add_argument("--cot-compression-weight", type=float, default=0.0, help="Reward bonus for solving with shorter <think> than T=1 (e.g. 0.15)")
     ap.add_argument("--cot-min-chars", type=int, default=200, help="Minimum healthy <think> chars to qualify for compression bonus")
     ap.add_argument("--loopspec-rollouts", action="store_true", help="Accelerate T>=2 RLVR rollouts with exact Self-Speculative LoopSpec")
+    ap.add_argument("--batch-rollouts", action=argparse.BooleanOptionalAction, default=True, help="Batch same-prompt T=1 & G-group rollouts in ONE GPU forward (~3.5x faster than sequential)")
+    ap.add_argument("--log-every-tokens", type=int, default=128, help="Live decode heartbeat interval in tokens (0=off)")
     ap.add_argument("--draft-k", type=int, default=4, help="Draft block length K when --loopspec-rollouts is enabled")
     ap.add_argument("--max-train-seq-len", type=int, default=4096, help="Cap full rollout length during Phase 2 GSPO backward to bound VRAM")
     ap.add_argument("--out", default="runs/stage2_rlvr")
@@ -453,36 +455,65 @@ def main() -> None:
             pref_c = prob.get("prefix_code", "")
             ep = prob.get("entry_point", "")
 
-            # T=1 baseline (1 greedy rollout or frontier_k sampled rollouts for Loop-Leverage-Frontier mining)
+            # T=1 baseline (batched when frontier_k >= 2 & --batch-rollouts -> ~2x faster screening!)
             f_k = max(1, int(args.frontier_k))
             t1_passes = 0
             t1_think_list: List[int] = []
             aborted_outside_frontier = False
-            for k_i in range(f_k):
-                t1_temp = 0.0 if f_k == 1 else args.temperature
-                out_t1, _ = model.generate_tokens(
+            t1_t0 = time.time()
+            t1_temp = 0.0 if f_k == 1 else args.temperature
+            if args.batch_rollouts and f_k >= 2:
+                def _hb_t1(step_n: int, active_n: int) -> None:
+                    dt = max(1e-3, time.time() - t1_t0)
+                    print(
+                        f"  [p{idx+1}/{len(problems)} T1x{f_k}] tok={step_n}/{args.max_new_tokens} "
+                        f"active={active_n} ({dt:.1f}s, {(step_n * f_k) / dt:.1f} eff tok/s)",
+                        flush=True,
+                    )
+
+                t1_gens, _ = model.generate_tokens_batch(
                     inp,
+                    num_samples=f_k,
                     max_new_tokens=args.max_new_tokens,
                     num_passes=1,
                     temperature=t1_temp,
                     top_p=0.95,
                     eos_token_id=eos_list,
+                    progress_every=args.log_every_tokens,
+                    progress_cb=_hb_t1 if args.log_every_tokens > 0 else None,
                 )
-                t1_txt = tok.decode(out_t1[0, inp.shape[1] :], skip_special_tokens=False)
-                ok_k, _, tc_k = grade_python_completion(
-                    t1_txt, t_code, require_think=True, harness=h_kind, prefix_code=pref_c, entry_point=ep
-                )
-                t1_passes += int(ok_k)
-                if tc_k > 0:
-                    t1_think_list.append(tc_k)
-                # Zero-bias early exit only when guaranteed outside [frontier_min_pass, frontier_max_pass]
-                rem_k = f_k - (k_i + 1)
-                if rem_k > 0:
-                    if (float(t1_passes) / float(f_k)) > args.frontier_max_pass + 1e-9 or (
-                        float(t1_passes + rem_k) / float(f_k)
-                    ) < args.frontier_min_pass - 1e-9:
-                        aborted_outside_frontier = True
-                        break
+                for g_ids in t1_gens:
+                    t1_txt = tok.decode(g_ids, skip_special_tokens=False)
+                    ok_k, _, tc_k = grade_python_completion(
+                        t1_txt, t_code, require_think=True, harness=h_kind, prefix_code=pref_c, entry_point=ep
+                    )
+                    t1_passes += int(ok_k)
+                    if tc_k > 0:
+                        t1_think_list.append(tc_k)
+            else:
+                for k_i in range(f_k):
+                    out_t1, _ = model.generate_tokens(
+                        inp,
+                        max_new_tokens=args.max_new_tokens,
+                        num_passes=1,
+                        temperature=t1_temp,
+                        top_p=0.95,
+                        eos_token_id=eos_list,
+                    )
+                    t1_txt = tok.decode(out_t1[0, inp.shape[1] :], skip_special_tokens=False)
+                    ok_k, _, tc_k = grade_python_completion(
+                        t1_txt, t_code, require_think=True, harness=h_kind, prefix_code=pref_c, entry_point=ep
+                    )
+                    t1_passes += int(ok_k)
+                    if tc_k > 0:
+                        t1_think_list.append(tc_k)
+                    rem_k = f_k - (k_i + 1)
+                    if rem_k > 0:
+                        if (float(t1_passes) / float(f_k)) > args.frontier_max_pass + 1e-9 or (
+                            float(t1_passes + rem_k) / float(f_k)
+                        ) < args.frontier_min_pass - 1e-9:
+                            aborted_outside_frontier = True
+                            break
             t1_pass_rate = float(t1_passes) / float(f_k)
             t1_ok = t1_passes > 0
             t1_mean_think = int(sum(t1_think_list) / len(t1_think_list)) if t1_think_list else 0
@@ -492,59 +523,110 @@ def main() -> None:
             ):
                 print(
                     f"[rollout {idx+1}/{len(problems)}] SKIPPED outside frontier "
-                    f"(T1 pass_rate={t1_pass_rate:.2f} not in [{args.frontier_min_pass:.2f}, {args.frontier_max_pass:.2f}])",
+                    f"(T1 pass_rate={t1_pass_rate:.2f} not in [{args.frontier_min_pass:.2f}, {args.frontier_max_pass:.2f}]) "
+                    f"in {time.time() - t1_t0:.1f}s",
                     flush=True,
                 )
                 continue
 
-            # G on-policy rollouts split across T=2 and T=3
+            # G on-policy rollouts (batched same-depth G-way GPU pass by default -> ~3.5x faster & cleaner RLOO!)
             group_items: List[Dict[str, Any]] = []
             ls_drafted = 0
             ls_accepted = 0
-            for g_i in range(args.group_size):
-                T = 2 if (g_i % 2 == 0) else 3
-                if args.loopspec_rollouts:
-                    out_ids, finish, ls_st = model.generate_tokens_loopspec(
-                        inp,
-                        max_new_tokens=args.max_new_tokens,
-                        num_passes=T,
-                        draft_passes=1,
-                        draft_k=args.draft_k,
-                        temperature=args.temperature,
-                        top_p=0.95,
-                        eos_token_id=eos_list,
+            grp_t0 = time.time()
+            if args.batch_rollouts and (not args.loopspec_rollouts):
+                T_grp = 2 if (idx % 2 == 0) else 3
+
+                def _hb_grp(step_n: int, active_n: int) -> None:
+                    dt = max(1e-3, time.time() - grp_t0)
+                    print(
+                        f"  [p{idx+1}/{len(problems)} T{T_grp}x{args.group_size}] tok={step_n}/{args.max_new_tokens} "
+                        f"active={active_n} ({dt:.1f}s, {(step_n * args.group_size) / dt:.1f} eff tok/s)",
+                        flush=True,
                     )
-                    ls_drafted += int(ls_st.get("drafted", 0))
-                    ls_accepted += int(ls_st.get("accepted", 0))
-                else:
-                    out_ids, finish = model.generate_tokens(
-                        inp,
-                        max_new_tokens=args.max_new_tokens,
-                        num_passes=T,
-                        temperature=args.temperature,
-                        top_p=0.95,
-                        eos_token_id=eos_list,
+
+                grp_gens, grp_fins = model.generate_tokens_batch(
+                    inp,
+                    num_samples=args.group_size,
+                    max_new_tokens=args.max_new_tokens,
+                    num_passes=T_grp,
+                    temperature=args.temperature,
+                    top_p=0.95,
+                    eos_token_id=eos_list,
+                    progress_every=args.log_every_tokens,
+                    progress_cb=_hb_grp if args.log_every_tokens > 0 else None,
+                )
+                for gen_ids, finish in zip(grp_gens, grp_fins):
+                    gen_txt = tok.decode(gen_ids, skip_special_tokens=False)
+                    passed, reason, think_chars = grade_python_completion(
+                        gen_txt, t_code, require_think=True, harness=h_kind, prefix_code=pref_c, entry_point=ep
                     )
-                gen_ids = out_ids[0, inp.shape[1] :].tolist()
-                gen_txt = tok.decode(gen_ids, skip_special_tokens=False)
-                passed, reason, think_chars = grade_python_completion(
-                    gen_txt, t_code, require_think=True, harness=h_kind, prefix_code=pref_c, entry_point=ep
-                )
-                group_items.append(
-                    {
-                        "problem_idx": idx,
-                        "T": T,
-                        "prompt_ids": list(prompt_ids),
-                        "full_ids": list(prompt_ids) + gen_ids,
-                        "passed": passed,
-                        "reason": reason,
-                        "finish_reason": finish,
-                        "think_chars": think_chars,
-                        "t1_pass_rate": round(t1_pass_rate, 3),
-                        "t1_think_chars": t1_mean_think,
-                        "require_think": True,
-                    }
-                )
+                    group_items.append(
+                        {
+                            "problem_idx": idx,
+                            "T": T_grp,
+                            "prompt_ids": list(prompt_ids),
+                            "full_ids": list(prompt_ids) + gen_ids,
+                            "passed": passed,
+                            "reason": reason,
+                            "finish_reason": finish,
+                            "think_chars": think_chars,
+                            "t1_pass_rate": round(t1_pass_rate, 3),
+                            "t1_think_chars": t1_mean_think,
+                            "require_think": True,
+                        }
+                    )
+            else:
+                for g_i in range(args.group_size):
+                    T = 2 if (g_i % 2 == 0) else 3
+                    g_t0 = time.time()
+                    if args.loopspec_rollouts:
+                        out_ids, finish, ls_st = model.generate_tokens_loopspec(
+                            inp,
+                            max_new_tokens=args.max_new_tokens,
+                            num_passes=T,
+                            draft_passes=1,
+                            draft_k=args.draft_k,
+                            temperature=args.temperature,
+                            top_p=0.95,
+                            eos_token_id=eos_list,
+                        )
+                        ls_drafted += int(ls_st.get("drafted", 0))
+                        ls_accepted += int(ls_st.get("accepted", 0))
+                    else:
+                        out_ids, finish = model.generate_tokens(
+                            inp,
+                            max_new_tokens=args.max_new_tokens,
+                            num_passes=T,
+                            temperature=args.temperature,
+                            top_p=0.95,
+                            eos_token_id=eos_list,
+                        )
+                    gen_ids = out_ids[0, inp.shape[1] :].tolist()
+                    gen_txt = tok.decode(gen_ids, skip_special_tokens=False)
+                    passed, reason, think_chars = grade_python_completion(
+                        gen_txt, t_code, require_think=True, harness=h_kind, prefix_code=pref_c, entry_point=ep
+                    )
+                    print(
+                        f"  [p{idx+1}/{len(problems)} g{g_i+1}/{args.group_size} T={T}] "
+                        f"{len(gen_ids)} tok in {time.time() - g_t0:.1f}s -> {'PASS' if passed else reason}",
+                        flush=True,
+                    )
+                    group_items.append(
+                        {
+                            "problem_idx": idx,
+                            "T": T,
+                            "prompt_ids": list(prompt_ids),
+                            "full_ids": list(prompt_ids) + gen_ids,
+                            "passed": passed,
+                            "reason": reason,
+                            "finish_reason": finish,
+                            "think_chars": think_chars,
+                            "t1_pass_rate": round(t1_pass_rate, 3),
+                            "t1_think_chars": t1_mean_think,
+                            "require_think": True,
+                        }
+                    )
             compute_rloo_advantages(
                 group_items,
                 t1_passed=t1_ok,

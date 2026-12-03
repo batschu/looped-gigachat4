@@ -609,15 +609,106 @@ def build_verified_coding_split(n: int = 400, seed: int = 10_000) -> List[Dict[s
     return [gens[i % len(gens)](rng) for i in range(n)]
 
 
+def _gen_latent_stack_machine(rng: random.Random) -> Dict[str, Any]:
+    """Multi-step register/stack VM execution (forces internal multi-pass state tracking)."""
+    mod = rng.choice([97, 101, 107, 113])
+    stack: List[int] = [rng.randint(2, 19), rng.randint(2, 19)]
+    init_vals = list(stack)
+    ops_desc: List[str] = []
+    trace = [f"Init stack (bottom->top): {list(stack)} (mod {mod})"]
+    n_steps = rng.randint(6, 9)
+    for st in range(n_steps):
+        op = rng.choice(["PUSH", "ADD", "SUB", "SWAP", "MUL_TOP", "COND_ADD"])
+        if op == "PUSH" or len(stack) < 2:
+            v = rng.randint(1, 25)
+            stack.append(v)
+            ops_desc.append(f"{st+1}. PUSH {v}")
+        elif op == "ADD":
+            b, a = stack.pop(), stack.pop()
+            stack.append((a + b) % mod)
+            ops_desc.append(f"{st+1}. ADD (pop b, a -> push (a+b)%{mod})")
+        elif op == "SUB":
+            b, a = stack.pop(), stack.pop()
+            stack.append((a - b) % mod)
+            ops_desc.append(f"{st+1}. SUB (pop b, a -> push (a-b)%{mod})")
+        elif op == "SWAP":
+            stack[-1], stack[-2] = stack[-2], stack[-1]
+            ops_desc.append(f"{st+1}. SWAP top two")
+        elif op == "MUL_TOP":
+            k = rng.randint(2, 5)
+            stack[-1] = (stack[-1] * k) % mod
+            ops_desc.append(f"{st+1}. MUL_TOP {k} (top = (top*{k})%{mod})")
+        else:
+            d = rng.randint(3, 17)
+            if stack[-1] % 2 == 0:
+                stack[-1] = (stack[-1] + d) % mod
+            else:
+                stack[-1] = (stack[-1] - d) % mod
+            ops_desc.append(f"{st+1}. IF top even: top=(top+{d})%{mod} ELSE top=(top-{d})%{mod}")
+        trace.append(f"After {ops_desc[-1]}: {list(stack)}")
+    final_val = stack[-1]
+    prompt = (
+        f"Execute this stack machine modulo {mod}. Initial stack (bottom to top): `{init_vals}`.\n"
+        + "\n".join(ops_desc)
+        + "\n\nWhat is the final top-of-stack integer? Write `FINAL: <int>`."
+    )
+    return {
+        "task": "latent_stack_vm",
+        "difficulty": "medium",
+        "prompt": prompt,
+        "reasoning": "\n".join(trace),
+        "answer": f"FINAL: {final_val}",
+    }
+
+
+def _gen_latent_modular_chain(rng: random.Random) -> Dict[str, Any]:
+    """Multi-hop conditional modular recurrence (no-CoT latent depth signal)."""
+    mod = rng.choice([73, 89, 97, 101])
+    x = rng.randint(3, 40)
+    y = rng.randint(3, 40)
+    x0, y0 = x, y
+    n_hops = rng.randint(6, 9)
+    rules: List[str] = []
+    trace = [f"Init: x={x}, y={y} (mod {mod})"]
+    for i in range(n_hops):
+        c1, c2 = rng.randint(2, 7), rng.randint(1, 15)
+        if i % 2 == 0:
+            if (x + y) % 2 == 0:
+                x = (x * c1 + y + c2) % mod
+            else:
+                x = (x + y * c1 + c2) % mod
+            rules.append(f"Step {i+1}: if (x+y) even: x=(x*{c1}+y+{c2})%{mod} else x=(x+y*{c1}+{c2})%{mod}")
+        else:
+            if x >= y:
+                y = (y * c1 + x - c2) % mod
+            else:
+                y = (x * c1 + y + c2) % mod
+            rules.append(f"Step {i+1}: if x>=y: y=(y*{c1}+x-{c2})%{mod} else y=(x*{c1}+y+{c2})%{mod}")
+        trace.append(f"After step {i+1}: x={x}, y={y}")
+    ans = (x + y) % mod
+    prompt = (
+        f"Starting with `x = {x0}`, `y = {y0}` (all arithmetic modulo `{mod}`), apply:\n"
+        + "\n".join(rules)
+        + f"\n\nReturn `(x + y) % {mod}` as `FINAL: <int>`."
+    )
+    return {
+        "task": "latent_mod_chain",
+        "difficulty": "medium",
+        "prompt": prompt,
+        "reasoning": "\n".join(trace),
+        "answer": f"FINAL: {ans}",
+    }
+
+
 def build_latent_tasks(n: int = 200, seed: int = 20_000) -> List[Dict[str, Any]]:
-    """Build ``n`` multi-step execution tracing & graph traversal items."""
+    """Build ``n`` multi-step execution tracing, graph traversal, stack VM & modular chain items."""
     rng = random.Random(seed)
-    gens = [_gen_latent_trace, _gen_latent_graph]
+    gens = [_gen_latent_trace, _gen_latent_graph, _gen_latent_stack_machine, _gen_latent_modular_chain]
     return [gens[i % len(gens)](rng) for i in range(n)]
 
 
 def load_external_jsonl_or_parquet(path: str) -> List[Dict[str, Any]]:
-    """Load external coding/reasoning JSONL or Parquet traces (OpenCodeReasoning, KodCode, etc.)."""
+    """Load external coding/reasoning JSONL or Parquet traces (OpenCodeReasoning, KodCode, v3 curated, etc.)."""
     p = Path(path)
     if not p.exists():
         raise FileNotFoundError(f"External dataset not found: {p}")
@@ -636,15 +727,19 @@ def load_external_jsonl_or_parquet(path: str) -> List[Dict[str, Any]]:
         if "messages" in r and isinstance(r["messages"], list) and len(r["messages"]) >= 2:
             rows.append(r)
         elif "prompt" in r and ("answer" in r or "response" in r or "output" in r):
-            rows.append(
-                {
-                    "task": r.get("task", "ext_coding"),
-                    "prompt": str(r["prompt"]),
-                    "reasoning": str(r.get("reasoning") or r.get("reasoning_content") or ""),
-                    "answer": str(r.get("answer") or r.get("response") or r.get("output") or ""),
-                    "tests": r.get("tests", ""),
-                }
-            )
+            rec: Dict[str, Any] = {
+                "task": r.get("task", "ext_coding"),
+                "prompt": str(r["prompt"]),
+                "reasoning": str(r.get("reasoning") or r.get("reasoning_content") or ""),
+                "answer": str(r.get("answer") or r.get("response") or r.get("output") or ""),
+                "tests": r.get("tests", ""),
+                "is_direct": bool(r.get("is_direct", False)),
+                "difficulty": str(r.get("difficulty", "medium")),
+            }
+            if "input_ids" in r and "prompt_len" in r and isinstance(r["input_ids"], list):
+                rec["input_ids"] = r["input_ids"]
+                rec["prompt_len"] = int(r["prompt_len"])
+            rows.append(rec)
     return rows
 
 
@@ -701,9 +796,26 @@ def encode_supervised(
 ) -> Optional[Tuple[torch.LongTensor, int]]:
     """Encode a supervised ``(prompt[, reasoning], answer)`` item for GigaChat4.
 
+    Supports zero-overhead pre-tokenized rows (``input_ids`` + ``prompt_len`` from
+    ``build_dataset_v3.py``) when the row's stored ``is_direct`` matches ``enable_thinking``.
     Returns ``(input_ids_[1, L], prompt_len)`` or ``None`` if truncated or fewer than
     4 supervised assistant tokens fit inside ``seq_len``.
     """
+    # Fast pre-tokenized path (0 ms Jinja/BPE overhead during GPU training!)
+    if "input_ids" in item and "prompt_len" in item:
+        row_is_direct = bool(item.get("is_direct", False)) or (not bool(item.get("reasoning")))
+        want_direct = (not enable_thinking) or row_is_direct
+        if want_direct == row_is_direct:
+            full_ids = list(item["input_ids"])
+            prompt_len = int(item["prompt_len"])
+            if drop_truncated and len(full_ids) > seq_len:
+                return None
+            full_ids = full_ids[:seq_len]
+            prompt_len = min(prompt_len, len(full_ids))
+            if len(full_ids) - prompt_len < 4 or prompt_len < 1:
+                return None
+            return torch.tensor([full_ids], dtype=torch.long), prompt_len
+
     if "messages" in item and isinstance(item["messages"], list) and len(item["messages"]) >= 2:
         msgs = item["messages"]
         prefix_msgs = msgs[:-1]

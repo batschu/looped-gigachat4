@@ -425,7 +425,7 @@ def test_gate_f3_gspo_loss_and_verified_data_builders() -> None:
     latent = build_latent_tasks(n=12, seed=42)
     assert len(coding) == 18 and len(latent) == 12
     assert len(DIRECT_RETENTION_ITEMS) >= 4
-    assert {x["task"] for x in latent} == {"latent_trace", "latent_graph"}
+    assert {x["task"] for x in latent} == {"latent_trace", "latent_graph", "latent_stack_vm", "latent_mod_chain"}
 
     # Verify Stage 2 RLVR subprocess harnesses (kodcode + leetcode)
     from scripts.train_stage2_rlvr import grade_python_completion
@@ -1309,3 +1309,86 @@ def test_gate_f13_audit_regression_guards() -> None:
     cal_seqs = [(torch.randint(3, 240, (1, 20), dtype=torch.long), slice(4, 19)) for _ in range(4)]
     m_cal = train_halting_head(m_id, cal_head, cal_seqs, num_passes=3, steps=25, lr=5e-3, chunk_size=16, threshold=0.70, seed=7)
     assert m_cal["final_p0_halt_rate"] >= 0.85, f"Expected calibrated p0_halt_rate >= 0.85 on identity model, got {m_cal}"
+
+
+def test_gate_f14_batched_decode_dsa_fastpath_and_v3_dataset_filters() -> None:
+    """Gate 14: Bit-exact DSA kv_len<=topk fast path, zero-padding generate_tokens_batch parity, and v3 dataset filters."""
+    from looped_gigachat4.data import build_latent_tasks, encode_supervised
+    from scripts.build_dataset_v3 import _norm_key, extract_swesmith_patch_turn, is_bloated_reasoning
+
+    # 1. DSA fast-path (kv_len <= index_topk=8) AND transition past kv_len > 8 matches stock bit-tightly!
+    stock, looped = _make_mini_v2_pair(seed=113, fast_moe_dispatch=False)
+    looped.eval()
+    ids_short = torch.randint(3, 240, (1, 6), dtype=torch.long)  # <= index_topk=8
+    ids_long = torch.randint(3, 240, (1, 16), dtype=torch.long)  # > index_topk=8
+    with torch.no_grad():
+        assert torch.max(torch.abs(stock(ids_short).logits - looped(ids_short, num_passes=3))).item() < 1e-6
+        assert torch.max(torch.abs(stock(ids_long).logits - looped(ids_long, num_passes=3))).item() < 1e-6
+
+    # 2. generate_tokens_batch (B=3, greedy & crossing index_topk=8!) is 100% token-identical to generate_tokens
+    _perturb_all_adapters(looped, scale=0.04, seed=29)
+    looped.eval()
+    prompt = torch.randint(3, 240, (1, 6), dtype=torch.long)
+    ref_ids, ref_fin = looped.generate_tokens(prompt, max_new_tokens=6, num_passes=3, temperature=0.0, loop_cd_omega=0.15)
+    ref_gen = ref_ids[0, prompt.shape[1] :].tolist()
+    hb_calls: List[Tuple[int, int]] = []
+    b_gens, b_fins = looped.generate_tokens_batch(
+        prompt,
+        num_samples=3,
+        max_new_tokens=6,
+        num_passes=3,
+        temperature=0.0,
+        loop_cd_omega=0.15,
+        progress_every=3,
+        progress_cb=lambda st, act: hb_calls.append((st, act)),
+    )
+    assert len(b_gens) == 3 and len(hb_calls) >= 1
+    for g, f in zip(b_gens, b_fins):
+        assert g == ref_gen and f == ref_fin, f"Batched greedy decode mismatch: {g} vs {ref_gen}"
+
+    # Sampling mode produces valid independent sequences & handles per-row EOS stop cleanly
+    b_samp, b_sfin = looped.generate_tokens_batch(
+        prompt, num_samples=4, max_new_tokens=8, num_passes=2, temperature=0.9, top_p=0.95
+    )
+    assert len(b_samp) == 4 and all(1 <= len(g) <= 8 for g in b_samp) and len(b_sfin) == 4
+
+    # 3. v3 dataset quality filters (CoT bloat, SWE-smith patch extraction, 4-family latent, pre-tokenized fast path)
+    assert not is_bloated_reasoning("Step 1: factor x^2 - 1 = (x-1)(x+1). Wait, check x=1. Done.")
+    bloated = ("Wait, let me double check this step carefully. " * 14).strip()
+    assert is_bloated_reasoning(bloated)
+
+    fake_swe = [
+        {"role": "user", "content": "Issue #42: fix off-by-one bug in parser.py when handling empty lines at EOF. " * 3},
+        {"role": "assistant", "content": "Let me explore the repository using find_file and grep to locate parser.py first. " * 3},
+        {"role": "tool", "content": "def parse(lines):\n    return lines[:-1]  # drops last valid line when non-empty\n" * 2},
+        {"role": "assistant", "content": "<think>The bug is lines[:-1] unconditionally dropping the last line.</think>\n\n```python\ndef parse(lines):\n    return [ln for ln in lines if ln]\n```" * 2},
+    ]
+    ext = extract_swesmith_patch_turn(fake_swe)
+    assert ext is not None
+    sw_p, sw_r, sw_a = ext
+    assert "Relevant repository context:" in sw_p and "find_file" not in sw_a and "def parse" in sw_a and sw_r
+
+    # Full-text dedup distinguishes templated prompts sharing identical 400-char prefix
+    pref = "A" * 450
+    assert _norm_key(pref + " case 1") != _norm_key(pref + " case 2")
+
+    # 4-family latent tasks include stack VM & modular chain, and pre-tokenized fast path matches live encoding
+    lat = build_latent_tasks(n=8, seed=123)
+    assert {"latent_trace", "latent_graph", "latent_stack_vm", "latent_mod_chain"} == {x["task"] for x in lat}
+
+    class _MiniTok:
+        chat_template = None
+
+        def encode(self, s: str, add_special_tokens: bool = False):
+            return [3 + (sum(ord(c) for c in w) % 240) for w in s.split()]
+
+    mtok = _MiniTok()
+    item = dict(lat[2], is_direct=False)
+    enc_live = encode_supervised(mtok, item, seq_len=512, enable_thinking=True, drop_truncated=False)
+    assert enc_live is not None
+    live_ids, live_plen = enc_live
+    pre_item = dict(item, input_ids=live_ids[0].tolist(), prompt_len=live_plen)
+    enc_fast = encode_supervised(mtok, pre_item, seq_len=512, enable_thinking=True, drop_truncated=False)
+    assert enc_fast is not None
+    fast_ids, fast_plen = enc_fast
+    assert torch.equal(live_ids, fast_ids) and live_plen == fast_plen

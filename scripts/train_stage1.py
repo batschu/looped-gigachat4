@@ -243,6 +243,7 @@ def main() -> None:
     # Data
     ap.add_argument("--code-data", default=None, help="Path to sft_train_2k.jsonl / sft_train_4k.jsonl")
     ap.add_argument("--ext-coding-frac", type=float, default=0.80)
+    ap.add_argument("--difficulty-weighted", action="store_true", help="Sample hard/medium/easy external items with 1.5/1.0/0.6 weights (auto-on in --v2)")
     ap.add_argument("--n-coding", type=int, default=400)
     ap.add_argument("--n-latent", type=int, default=200)
 
@@ -292,6 +293,7 @@ def main() -> None:
         if args.lam_router_div <= 0.0:
             args.lam_router_div = 0.01
         args.log_router_stats = True
+        args.difficulty_weighted = True
 
     if args.mini_smoke:
         args.core_start = 4
@@ -407,13 +409,21 @@ def main() -> None:
         torch.set_rng_state(state["torch_rng"])
         print(f"[resume] Restored exact training state at step {start_step} from {resume_path}", flush=True)
 
-    # Build/load data pools
+    # Build/load data pools (v3-aware: diverse Direct retention + difficulty-weighted sampling + pre-tokenized fast path)
     coding_items = build_verified_coding_split(n=args.n_coding, seed=args.seed)
     latent_items = build_latent_tasks(n=args.n_latent, seed=args.seed + 1)
     ext_items = load_external_jsonl_or_parquet(args.code_data) if args.code_data else []
-    ret_bank = list(DIRECT_RETENTION_ITEMS) + coding_items[: min(50, len(coding_items))]
+    ext_direct = [x for x in ext_items if x.get("is_direct")]
+    ret_bank = list(DIRECT_RETENTION_ITEMS) + ext_direct[: min(400, len(ext_direct))] + coding_items[: min(50, len(coding_items))]
+
+    diff_w_map = {"hard": 1.5, "medium": 1.0, "easy": 0.6}
+    ext_weights: Optional[List[float]] = None
+    if args.difficulty_weighted and ext_items:
+        ext_weights = [diff_w_map.get(str(x.get("difficulty", "medium")).lower(), 1.0) for x in ext_items]
+    n_pretok = sum(1 for x in ext_items if "input_ids" in x and "prompt_len" in x)
     print(
-        f"[data] Pools: ext={len(ext_items)}, coding={len(coding_items)}, latent={len(latent_items)}, ret={len(ret_bank)}",
+        f"[data] Pools: ext={len(ext_items)} (pretok={n_pretok}, diff_weighted={ext_weights is not None}), "
+        f"coding={len(coding_items)}, latent={len(latent_items)}, ret={len(ret_bank)}",
         flush=True,
     )
 
@@ -466,7 +476,7 @@ def main() -> None:
                     for _try in range(16):
                         r_pool = rng.random()
                         if ext_items and r_pool < ext_p:
-                            cand = rng.choice(ext_items)
+                            cand = rng.choices(ext_items, weights=ext_weights, k=1)[0] if ext_weights is not None else rng.choice(ext_items)
                         elif r_pool < code_cut:
                             cand = rng.choice(coding_items)
                         else:
