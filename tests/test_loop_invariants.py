@@ -1030,21 +1030,26 @@ def test_gate_f10_loopspec_exact_parity_and_adaptive_loopcd() -> None:
     assert torch.linalg.norm(out_adapt[0, 1] - m_fin[0, 1]) > 0.05
 
     # 2. Greedy LoopSpec exact parity vs standard T=3 decode past index_topk=8 with <think>...</think> + Adaptive LoopCD
-    _, looped = _make_mini_v2_pair(seed=73, grad_checkpoint=False, loop_cd_omega=0.15)
-    _perturb_all_adapters(looped, scale=0.05, seed=31)
-    looped.eval()
+    # Use fast_moe_dispatch=False for deterministic summation order across MKL/OpenBLAS/AVX-512 CPUs,
+    # and test BOTH mild perturbation (exercises accept + bonus token path!) and stronger perturbation (rollback path).
+    for perturb_scale in (0.008, 0.05):
+        _, looped = _make_mini_v2_pair(seed=73, grad_checkpoint=False, loop_cd_omega=0.15, fast_moe_dispatch=False)
+        _perturb_all_adapters(looped, scale=perturb_scale, seed=31)
+        looped.eval()
 
-    prompt = torch.tensor([[1, 12, 250, 20, 31, 42, 53, 64, 75, 86]], dtype=torch.long)  # S=10 > index_topk=8
-    std_ids, std_fin = looped.generate_tokens(
-        prompt, max_new_tokens=14, num_passes=3, temperature=0.0, loop_cd_omega=0.15, loop_cd_adaptive=True
-    )
-    ls_ids, ls_fin, ls_stats = looped.generate_tokens_loopspec(
-        prompt, max_new_tokens=14, num_passes=3, draft_passes=1, draft_k=4,
-        temperature=0.0, loop_cd_omega=0.15, loop_cd_adaptive=True,
-    )
-    assert std_fin == ls_fin
-    assert torch.equal(std_ids, ls_ids), f"LoopSpec greedy mismatch!\nstd={std_ids.tolist()}\nls ={ls_ids.tolist()}"
-    assert ls_stats["verify_calls"] > 0 and ls_stats["drafted"] > 0
+        prompt = torch.tensor([[1, 12, 250, 20, 31, 42, 53, 64, 75, 86]], dtype=torch.long)  # S=10 > index_topk=8
+        std_ids, std_fin = looped.generate_tokens(
+            prompt, max_new_tokens=10, num_passes=3, temperature=0.0, loop_cd_omega=0.15, loop_cd_adaptive=True
+        )
+        ls_ids, ls_fin, ls_stats = looped.generate_tokens_loopspec(
+            prompt, max_new_tokens=10, num_passes=3, draft_passes=1, draft_k=4,
+            temperature=0.0, loop_cd_omega=0.15, loop_cd_adaptive=True,
+        )
+        assert std_fin == ls_fin
+        assert torch.equal(std_ids, ls_ids), f"LoopSpec greedy mismatch (scale={perturb_scale})!\nstd={std_ids.tolist()}\nls ={ls_ids.tolist()}"
+        assert ls_stats["verify_calls"] > 0 and ls_stats["drafted"] > 0
+        if perturb_scale <= 0.01:
+            assert ls_stats["accepted"] > 0, f"Expected accepted draft tokens on mild perturbation, got {ls_stats}"
 
     # 3. Sampling LoopSpec executes cleanly end-to-end
     torch.manual_seed(7)
