@@ -1,0 +1,1055 @@
+"""Comprehensive offline invariant test suite for LoopedGigaChat4 (Gates 0, 1, 2A, 2B, 3).
+
+Runs entirely on CPU in seconds using ``MiniGigaChat4ForCausalLM`` (<10 MB RAM)
+while exercising every structural path of ``ai-sage/GigaChat4-37B-A4B``:
+  - 3:1 GDN + DSA-MLA hybrid layers
+  - Dense Layer 0 in Prelude + MoE (routed experts + shared expert + sigmoid/bias router)
+  - DSA sparse masking PAST ``index_topk``
+  - ``GatedNorm`` + ``final_logit_softcapping = 30.0``
+  - ``WorkspaceEntry``, ``CrossPassMixer``, ``PassLoRALinear``, ``LoopedRouterWrapper``,
+    ``ResidualTapBridge``, ``LoopedGigaChat4DynamicCache``, ``LoopCD-Hidden``
+"""
+
+from __future__ import annotations
+
+import copy
+from pathlib import Path
+from typing import Dict
+
+import pytest
+import torch
+
+from looped_gigachat4.config import GigaChat4LoopConfig
+from looped_gigachat4.data import (
+    DIRECT_RETENTION_ITEMS,
+    build_latent_tasks,
+    build_verified_coding_split,
+    encode_retention,
+    encode_supervised,
+)
+from looped_gigachat4.losses import (
+    chunked_lm_ce_loss,
+    chunked_sparse_kl_loss,
+    dflash_tap_alignment_loss,
+    extract_topk_teacher_chunked,
+    gspo_surrogate_loss,
+    pass_weights,
+)
+from looped_gigachat4.mini_gigachat4 import MiniGigaChat4Config, MiniGigaChat4ForCausalLM
+from looped_gigachat4.model import LoopedGigaChat4
+
+
+def _make_mini_pair(
+    seed: int = 42,
+    grad_checkpoint: bool = True,
+    loop_cd_omega: float = 0.0,
+    enable_dflash_bridges: bool = True,
+    fast_moe_dispatch: bool = True,
+) -> tuple[MiniGigaChat4ForCausalLM, LoopedGigaChat4]:
+    torch.manual_seed(seed)
+    mcfg = MiniGigaChat4Config(
+        vocab_size=256,
+        hidden_size=48,
+        intermediate_size=96,
+        moe_intermediate_size=24,
+        num_hidden_layers=12,  # 3 macro-blocks: [0..3] prelude, [4..7] core, [8..11] coda
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        n_shared_experts=1,
+        n_routed_experts=6,
+        kv_lora_rank=12,
+        q_lora_rank=24,
+        qk_rope_head_dim=8,
+        qk_nope_head_dim=8,
+        v_head_dim=8,
+        qk_head_dim=16,
+        num_experts_per_tok=2,
+        first_k_dense_replace=1,
+        full_attention_layers=[3, 7, 11],
+        linear_key_head_dim=8,
+        linear_value_head_dim=8,
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        index_n_heads=4,
+        index_head_dim=8,
+        index_topk=8,  # Actively triggers sparse top-k selection when S > 8
+    )
+    stock = MiniGigaChat4ForCausalLM(mcfg)
+    stock.eval()
+    base_copy = copy.deepcopy(stock)
+
+    lcfg = GigaChat4LoopConfig(
+        core_start=4,
+        core_end=8,
+        num_passes=3,
+        mode="gated_workspace",
+        mixer_rank=16,
+        entry_rank=16,
+        lora_rank=4,
+        lora_alpha=8.0,
+        router_lora_rank=4,
+        coda_lora_rank=4,
+        coda_lora_layers=4,
+        enable_dflash_bridges=enable_dflash_bridges,
+        dflash_bridge_rank=8,
+        dflash_tap_layers=(1, 4, 7, 10),
+        grad_checkpoint=grad_checkpoint,
+        max_passes=6,
+        loop_cd_omega=loop_cd_omega,
+        think_start_id=250,
+        think_end_id=251,
+    )
+    looped = LoopedGigaChat4(base_copy, lcfg, fast_moe_dispatch=fast_moe_dispatch)
+    return stock, looped
+
+
+def _perturb_all_adapters(model: LoopedGigaChat4, scale: float = 0.08, seed: int = 99) -> None:
+    g = torch.Generator().manual_seed(seed)
+    with torch.no_grad():
+        for name, p in model.canonical_trainable_params().items():
+            if "norm" in name:
+                p.add_(torch.randn(p.shape, generator=g, dtype=p.dtype) * (scale * 0.25))
+            else:
+                p.add_(torch.randn(p.shape, generator=g, dtype=p.dtype) * scale)
+
+
+def test_gate_f0_structure_fast_moe_and_param_uniqueness() -> None:
+    """Gate 0: Fast MoE parity, frozen base, zero duplicate params, zero dead bridges."""
+    stock, looped = _make_mini_pair(seed=7)
+
+    # Verify fast MoE dispatch matches reference Python MoE loop bit-tightly
+    x = torch.randn(2, 10, stock.config.hidden_size)
+    with torch.no_grad():
+        ref_moe = stock.model.layers[1].mlp(x)
+        fast_moe = looped.base.model.layers[1].mlp(x)
+    assert torch.max(torch.abs(ref_moe - fast_moe)).item() < 1e-6
+
+    # Verify 100% of routed experts and DSA indexers stay frozen
+    for lid, layer in enumerate(looped.base.model.layers):
+        if hasattr(layer.mlp, "experts"):
+            for p in layer.mlp.experts.parameters():
+                assert not p.requires_grad, f"Routed expert at layer {lid} must stay frozen!"
+        if hasattr(layer.self_attn, "indexer"):
+            for p in layer.self_attn.indexer.parameters():
+                assert not p.requires_grad, f"DSA indexer at layer {lid} must stay frozen!"
+
+    # Verify canonical_trainable_params matches nn.Module trainable params 1-to-1 with zero aliasing
+    canon = looped.canonical_trainable_params()
+    mod_trainable = [p for p in looped.parameters() if p.requires_grad]
+    assert len(canon) == len(mod_trainable)
+    assert {id(p) for p in canon.values()} == {id(p) for p in mod_trainable}
+
+    # Layer 1 is in prelude (< core_start=4), so only {4, 7, 10} should have DFlash bridges
+    assert set(looped.dflash_bridges.keys()) == {"4", "7", "10"}
+
+
+def test_gate_f1_exact_step0_identity_all_depths() -> None:
+    """Gate 1: Step-0 zero-init LoopedGigaChat4 matches stock GigaChat4 across T=1,2,3,4 past index_topk."""
+    ids = torch.randint(3, 240, (1, 18), dtype=torch.long)  # S=18 > index_topk=8
+
+    # 1a. Exact bit-tight identity when using identical MoE dispatch order
+    stock_exact, looped_exact = _make_mini_pair(seed=11, fast_moe_dispatch=False)
+    looped_exact.eval()
+    with torch.no_grad():
+        ref_logits = stock_exact(ids).logits
+        for T in (1, 2, 3, 4):
+            got_logits = looped_exact(ids, num_passes=T)
+            diff = torch.max(torch.abs(ref_logits - got_logits)).item()
+            assert diff < 1e-6, f"Exact Step-0 identity violated at T={T}: max |dlogit|={diff}"
+
+    # 1b. Tight FP32 tolerance with fast sorted MoE dispatch (different index_add_ summation order)
+    stock_fast, looped_fast = _make_mini_pair(seed=11, fast_moe_dispatch=True)
+    looped_fast.eval()
+    with torch.no_grad():
+        ref_logits_f = stock_fast(ids).logits
+        for T in (1, 2, 3, 4):
+            got_logits_f = looped_fast(ids, num_passes=T)
+            diff_f = torch.max(torch.abs(ref_logits_f - got_logits_f)).item()
+            assert diff_f < 5e-5, f"Fast-MoE Step-0 identity drifted at T={T}: max |dlogit|={diff_f}"
+
+
+def test_gate_f2a_cached_decode_and_rollback_parity_past_index_topk() -> None:
+    """Gate 2A: Autoregressive cached decode + snapshot/rollback parity at T=3 + LoopCD past index_topk."""
+    _, looped = _make_mini_pair(seed=17, loop_cd_omega=0.15)
+    _perturb_all_adapters(looped, scale=0.06, seed=123)
+    looped.eval()
+
+    # Include <think> (250) and </think> (251) tokens so LoopCD thinking mask is exercised!
+    seq = [1, 12, 250, 20, 31, 42, 53, 64, 75, 86, 97, 108, 119, 130, 251, 141, 152, 163]
+    ids = torch.tensor([seq], dtype=torch.long)  # S=18 > index_topk=8
+    prefix_len = 11
+
+    with torch.no_grad():
+        # Reference full uncached forward
+        full_logits = looped(ids, num_passes=3, loop_cd_omega=0.15)
+
+        # Cached prefill on first 11 tokens
+        cache = looped.make_loop_cache(num_passes=3)
+        t_mask_pref = torch.tensor(
+            [[False, False, True, True, True, True, True, True, True, True, True]], dtype=torch.bool
+        )
+        pref_logits, cache = looped(
+            ids[:, :prefix_len],
+            num_passes=3,
+            past_key_values=cache,
+            use_cache=True,
+            loop_cd_omega=0.15,
+            thinking_mask=t_mask_pref,
+        )
+        assert torch.max(torch.abs(pref_logits - full_logits[:, :prefix_len, :])).item() < 2.5e-3
+
+        # Take snapshot, decode wrong speculative branch, restore snapshot, then decode true tokens
+        snap = cache.snapshot()
+        bogus = torch.tensor([[77]], dtype=torch.long)
+        _, cache = looped(
+            bogus,
+            num_passes=3,
+            past_key_values=cache,
+            use_cache=True,
+            loop_cd_omega=0.15,
+            thinking_mask=torch.tensor([[True]]),
+        )
+        cache.restore(snap)
+
+        in_think = True
+        for pos in range(prefix_len, len(seq)):
+            tok_id = seq[pos]
+            if tok_id == 250:
+                in_think = True
+            elif tok_id == 251:
+                in_think = False
+            step_in = ids[:, pos : pos + 1]
+            step_logits, cache = looped(
+                step_in,
+                num_passes=3,
+                past_key_values=cache,
+                use_cache=True,
+                loop_cd_omega=0.15,
+                thinking_mask=torch.tensor([[in_think]], dtype=torch.bool),
+            )
+            ref_pos = full_logits[:, pos : pos + 1, :]
+            err = torch.max(torch.abs(step_logits - ref_pos)).item()
+            assert err < 2.5e-3, f"Cached decode drift at pos {pos}: max |dlogit|={err}"
+            assert torch.argmax(step_logits, dim=-1).item() == torch.argmax(ref_pos, dim=-1).item()
+
+
+def test_gate_f2b_gradients_detached_stem_checkpoint_save_load_and_descent(tmp_path: Path) -> None:
+    """Gate 2B: Detached stem == full forward, grad_ckpt parity, zero dead params, save/load, descent."""
+    _, model_full = _make_mini_pair(seed=23, grad_checkpoint=False, enable_dflash_bridges=True)
+    _perturb_all_adapters(model_full, scale=0.04, seed=55)
+    model_stem = copy.deepcopy(model_full)
+    model_ckpt = copy.deepcopy(model_full)
+    model_ckpt.cfg.grad_checkpoint = True
+
+    ids = torch.randint(3, 240, (1, 16), dtype=torch.long)
+    prompt_len = 5
+    ce_slice = slice(prompt_len - 1, -1)
+    targets = ids[:, prompt_len:]
+    weights = pass_weights(3, final_only=False)
+    active = [p for p, w in enumerate(weights) if w > 0.0]
+    taps = (1, 4, 7, 10)
+
+    # 1. Full forward grads (no stem detach, no grad_ckpt)
+    model_full.train()
+    model_full.zero_grad()
+    # Reference T=1 taps
+    with torch.no_grad():
+        anchor_ref, s0_ref, stem_taps_ref, aux_ref = model_full.compute_stem(ids, capture_layers=taps)
+        ref_normed, coda_taps_ref = model_full.head_from_core(
+            s0_ref, aux_ref, ablate_coda_lora=True, apply_bridge=False, logit_slice=ce_slice, skip_lm_head=True, capture_layers=taps
+        )
+        ref_taps = {**stem_taps_ref, **coda_taps_ref}
+        ref_idx, ref_top_lp, ref_stop_lp = extract_topk_teacher_chunked(
+            model_full._project_logits, ref_normed, k=32, chunk_size=8, stop_token_id=251
+        )
+
+    head_full, cur_taps_full = model_full(
+        ids,
+        num_passes=3,
+        deep_supervision=True,
+        decode_passes=active,
+        logit_slice=ce_slice,
+        skip_lm_head=True,
+        capture_layers=taps,
+    )
+    loss_full = sum(
+        weights[p] * model_full.chunked_lm_ce_loss(head_full[p], targets, chunk_size=4)
+        for p in active
+    )
+    loss_full = loss_full + 0.1 * chunked_sparse_kl_loss(
+        model_full._project_logits,
+        head_full[-1],
+        ref_idx,
+        ref_top_lp,
+        chunk_size=4,
+        stop_token_id=251,
+        ref_stop_lp=ref_stop_lp,
+        lam_stop=0.5,
+        use_checkpoint=False,
+    )
+    loss_full = loss_full + 0.05 * dflash_tap_alignment_loss(cur_taps_full, ref_taps, taps, core_start=4)
+    loss_full.backward()
+    grads_full: Dict[str, torch.Tensor] = {
+        k: p.grad.detach().clone() for k, p in model_full.canonical_trainable_params().items()
+    }
+
+    # 2. Detached stem grads (grad_ckpt=False)
+    model_stem.train()
+    model_stem.zero_grad()
+    anchor, s0, stem_cap, aux = model_stem.compute_stem(ids, capture_layers=taps)
+    head_stem, cur_taps_stem = model_stem.forward_from_stem(
+        anchor,
+        s0,
+        aux,
+        num_passes=3,
+        deep_supervision=True,
+        decode_passes=active,
+        logit_slice=ce_slice,
+        skip_lm_head=True,
+        capture_layers=taps,
+        stem_captured=stem_cap,
+    )
+    loss_stem = sum(
+        weights[p] * model_stem.chunked_lm_ce_loss(head_stem[p], targets, chunk_size=4)
+        for p in active
+    )
+    loss_stem = loss_stem + 0.1 * chunked_sparse_kl_loss(
+        model_stem._project_logits,
+        head_stem[-1],
+        ref_idx,
+        ref_top_lp,
+        chunk_size=4,
+        stop_token_id=251,
+        ref_stop_lp=ref_stop_lp,
+        lam_stop=0.5,
+        use_checkpoint=False,
+    )
+    loss_stem = loss_stem + 0.05 * dflash_tap_alignment_loss(cur_taps_stem, ref_taps, taps, core_start=4)
+    loss_stem.backward()
+
+    assert abs(loss_full.item() - loss_stem.item()) < 1e-5
+    zero_grad_keys = []
+    for k, p in model_stem.canonical_trainable_params().items():
+        assert p.grad is not None, f"Missing gradient for {k}"
+        assert torch.isfinite(p.grad).all(), f"Non-finite gradient for {k}"
+        if p.grad.abs().max().item() == 0.0:
+            zero_grad_keys.append(k)
+        # Note: unused pass/rem slots for T=3 (slots >= 2) naturally stay 0 for T=3 alone
+        gdiff = torch.max(torch.abs(p.grad - grads_full[k])).item()
+        assert gdiff < 1e-4, f"Detached stem grad mismatch on {k}: {gdiff}"
+    # Every active parameter tensor must have non-zero gradients (including router LoRA!)
+    assert len(zero_grad_keys) == 0, f"Unexpected zero-grad tensors: {zero_grad_keys}"
+    assert any("mlp.gate.lora_b" in k and model_stem.canonical_trainable_params()[k].grad.abs().max() > 0 for k in grads_full)
+
+    # 3. Gradient checkpointing parity
+    model_ckpt.train()
+    model_ckpt.zero_grad()
+    anchor_c, s0_c, stem_cap_c, aux_c = model_ckpt.compute_stem(ids, capture_layers=taps)
+    head_c, cur_taps_c = model_ckpt.forward_from_stem(
+        anchor_c,
+        s0_c,
+        aux_c,
+        num_passes=3,
+        deep_supervision=True,
+        decode_passes=active,
+        logit_slice=ce_slice,
+        skip_lm_head=True,
+        capture_layers=taps,
+        stem_captured=stem_cap_c,
+    )
+    loss_c = sum(
+        weights[p] * model_ckpt.chunked_lm_ce_loss(head_c[p], targets, chunk_size=4)
+        for p in active
+    )
+    loss_c = loss_c + 0.1 * chunked_sparse_kl_loss(
+        model_ckpt._project_logits,
+        head_c[-1],
+        ref_idx,
+        ref_top_lp,
+        chunk_size=4,
+        stop_token_id=251,
+        ref_stop_lp=ref_stop_lp,
+        lam_stop=0.5,
+        use_checkpoint=True,
+    )
+    loss_c = loss_c + 0.05 * dflash_tap_alignment_loss(cur_taps_c, ref_taps, taps, core_start=4)
+    loss_c.backward()
+    assert abs(loss_c.item() - loss_stem.item()) < 1e-5
+    for k, p in model_ckpt.canonical_trainable_params().items():
+        assert p.grad is not None
+        gdiff = torch.max(torch.abs(p.grad - model_stem.canonical_trainable_params()[k].grad)).item()
+        assert gdiff < 1e-4, f"Grad-checkpoint mismatch on {k}: {gdiff}"
+
+    # 4. Save / Load round-trip bit-exactness
+    ckpt_file = tmp_path / "test_adapter.safetensors"
+    model_stem.save_adapters(ckpt_file, extra={"step": 1})
+    assert ckpt_file.exists() and ckpt_file.with_suffix(".json").exists()
+
+    _, reloaded = _make_mini_pair(seed=23, grad_checkpoint=False, enable_dflash_bridges=True)
+    reloaded.load_adapters(ckpt_file, strict=True)
+    model_stem.eval()
+    reloaded.eval()
+    with torch.no_grad():
+        lg_orig = model_stem(ids, num_passes=3)
+        lg_reload = reloaded(ids, num_passes=3)
+    assert torch.max(torch.abs(lg_orig - lg_reload)).item() == 0.0
+
+    # 5. Monotone multi-step AdamW loss descent starting from zero-init
+    _, trainer_model = _make_mini_pair(seed=31, grad_checkpoint=True, enable_dflash_bridges=False)
+    trainer_model.train()
+    opt = torch.optim.AdamW(
+        [p for p in trainer_model.canonical_trainable_params().values()], lr=5e-3
+    )
+    losses = []
+    anchor_t, s0_t, _, aux_t = trainer_model.compute_stem(ids)
+    for _ in range(8):
+        opt.zero_grad()
+        h_out = trainer_model.forward_from_stem(
+            anchor_t, s0_t, aux_t, num_passes=2, logit_slice=ce_slice, skip_lm_head=True
+        )
+        loss = trainer_model.chunked_lm_ce_loss(h_out, targets, chunk_size=8)
+        loss.backward()
+        opt.step()
+        losses.append(float(loss.item()))
+    assert losses[-1] < losses[0] - 0.1, f"Expected monotone descent, got {losses}"
+
+
+def test_gate_f3_gspo_loss_and_verified_data_builders() -> None:
+    """Gate 3: GSPO surrogate sanity + 100% unit-test-verified datasets + GigaChat4 encoding."""
+    ce = torch.tensor(1.2, requires_grad=True)
+    l_pos = gspo_surrogate_loss(ce, old_ce=1.3, advantage=1.0)
+    l_pos.backward()
+    assert ce.grad is not None and ce.grad.item() > 0.0  # minimizing loss decreases ce_theta!
+
+    coding = build_verified_coding_split(n=18, seed=42)
+    latent = build_latent_tasks(n=12, seed=42)
+    assert len(coding) == 18 and len(latent) == 12
+    assert len(DIRECT_RETENTION_ITEMS) >= 4
+    assert {x["task"] for x in latent} == {"latent_trace", "latent_graph"}
+
+    # Verify Stage 2 RLVR subprocess harnesses (kodcode + leetcode)
+    from scripts.train_stage2_rlvr import grade_python_completion
+
+    kc_raw = "<think>Check edge cases carefully.</think>\n\n```python\ndef add(a, b):\n    return a + b\n```"
+    kc_test = "from solution import add\ndef test_add():\n    assert add(2, 3) == 5\n"
+    ok_kc, r_kc, _ = grade_python_completion(kc_raw, kc_test, require_think=True, harness="kodcode")
+    assert ok_kc and r_kc == "ok"
+
+    lc_raw = "<think>Use hash map O(n).</think>\n\n```python\nclass Solution:\n    def twoSum(self, nums, target):\n        seen = {}\n        for i, x in enumerate(nums):\n            if target - x in seen:\n                return [seen[target - x], i]\n            seen[x] = i\n```"
+    lc_test = "def check(candidate):\n    assert candidate([2, 7, 11, 15], 9) == [0, 1]\n"
+    ok_lc, r_lc, _ = grade_python_completion(
+        lc_raw, lc_test, require_think=True, harness="leetcode", prefix_code="", entry_point="Solution().twoSum"
+    )
+    assert ok_lc and r_lc == "ok"
+
+    # Simple whitespace/char fallback tokenizer test
+    class _DummyTok:
+        chat_template = None
+
+        def encode(self, s: str, add_special_tokens: bool = False):
+            return [3 + (ord(c) % 200) for c in s]
+
+    tok = _DummyTok()
+    enc_think = encode_supervised(tok, coding[0], seq_len=4096, enable_thinking=True, drop_truncated=False)
+    enc_direct = encode_supervised(tok, coding[0], seq_len=4096, enable_thinking=False, drop_truncated=False)
+    assert enc_think is not None and enc_direct is not None
+    assert enc_think[0].shape[1] > enc_direct[0].shape[1]
+    ret_ids = encode_retention(tok, DIRECT_RETENTION_ITEMS[0], seq_len=512, enable_thinking=False)
+    assert ret_ids.shape[0] == 1 and ret_ids.shape[1] > 10
+
+
+def test_gate_f3b_real_gigachat4_tokenizer_chat_template() -> None:
+    """Verify real ai-sage/GigaChat4-37B-A4B chat_template.jinja uses reasoning=True/False & 128014/128015."""
+    from transformers import AutoTokenizer
+
+    try:
+        tok = AutoTokenizer.from_pretrained("ai-sage/GigaChat4-37B-A4B", trust_remote_code=True)
+    except Exception as exc:
+        pytest.skip(f"Real GigaChat4 tokenizer unavailable offline: {exc}")
+
+    coding = build_verified_coding_split(n=2, seed=7)
+    enc_think = encode_supervised(tok, coding[0], seq_len=2048, enable_thinking=True, drop_truncated=True)
+    enc_direct = encode_supervised(tok, coding[0], seq_len=2048, enable_thinking=False, drop_truncated=True)
+    assert enc_think is not None and enc_direct is not None
+
+    think_ids = enc_think[0][0].tolist()
+    direct_ids = enc_direct[0][0].tolist()
+    assert 128014 in think_ids and 128015 in think_ids
+    # In reasoning=True, <think>...</think> must have real reasoning tokens between 128014 and 128015
+    t_start = think_ids.index(128014)
+    t_end = think_ids.index(128015)
+    assert t_end - t_start > 10, f"Expected reasoning tokens inside <think>, got span {t_end - t_start}"
+    # In reasoning=False (Direct), GigaChat4 emits empty '<think></think>' immediately adjacent!
+    d_start = direct_ids.index(128014)
+    d_end = direct_ids.index(128015)
+    assert d_end == d_start + 1, f"Expected empty <think></think> in Direct mode, got span {d_end - d_start}"
+    assert len(think_ids) > len(direct_ids) + 20
+
+
+def test_gate_f4_sglang_prefolded_runtime_parity(tmp_path: Path) -> None:
+    """Gate 4: PreFoldedWorkspaceEntry & PreFoldedCrossPassMixer match training modules bit-tightly."""
+    from safetensors.torch import load_file as load_st
+    from sglang_looped_gigachat4.modeling_looped_gigachat4 import LoopedGigaChat4RuntimeAdapter
+
+    _, looped = _make_mini_pair(seed=77, grad_checkpoint=False)
+    _perturb_all_adapters(looped, scale=0.07, seed=88)
+    looped.eval()
+
+    ckpt = tmp_path / "prefold_test.safetensors"
+    looped.save_adapters(ckpt)
+    tensors = load_st(str(ckpt))
+    rt = LoopedGigaChat4RuntimeAdapter(looped.cfg, tensors, num_passes=3)
+
+    anchor = torch.randn(1, 10, looped.hidden_size)
+    s_prev = torch.randn(1, 10, looped.hidden_size)
+    x = torch.randn(1, 10, looped.hidden_size)
+
+    with torch.no_grad():
+        for p in (1, 2):
+            p_idx = p - 1
+            rem_idx = 3 - 1 - p
+            assert looped.workspace_entry is not None
+            ref_e = looped.workspace_entry(anchor, s_prev, p_idx=p_idx, rem_idx=rem_idx)
+            got_e = rt.entries[p_idx](anchor, s_prev)
+            assert torch.max(torch.abs(ref_e - got_e)).item() < 1e-5
+
+            for i, cs in enumerate(looped.core_steps):
+                ref_m = cs.mixer(x, s_prev, p_idx=p_idx, rem_idx=rem_idx)
+                got_m = rt.mixers[p_idx][i](x, s_prev)
+                assert torch.max(torch.abs(ref_m - got_m)).item() < 1e-5
+
+
+def test_gate_f5_frozen_fp8_linear_autograd() -> None:
+    """Gate 5: Frozen 1-byte FP8Linear patch computes exact forward, Ampere no_grad & dL/dx backward."""
+    from looped_gigachat4.model import _dequantize_fp8_weight_block, _patch_frozen_fp8_linears_for_autograd
+
+    class _MockFP8Linear(torch.nn.Module):
+        def __init__(self, out_f: int = 160, in_f: int = 256, blk: tuple[int, int] = (128, 128), fail_orig: bool = False):
+            super().__init__()
+            self.block_size = list(blk)
+            self.fail_orig = fail_orig
+            self.weight = torch.nn.Parameter(torch.randint(-5, 6, (out_f, in_f), dtype=torch.int8), requires_grad=False)
+            self.weight_scale_inv = torch.nn.Parameter(
+                torch.rand((out_f + blk[0] - 1) // blk[0], (in_f + blk[1] - 1) // blk[1], dtype=torch.float32) * 0.05,
+                requires_grad=False,
+            )
+            self.bias = None
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            if self.fail_orig:
+                raise RuntimeError("Native FP8 kernel requires sm_89+")
+            # Simulate inference-only Triton kernel that detaches graph
+            with torch.no_grad():
+                w = _dequantize_fp8_weight_block(self.weight, self.weight_scale_inv, self.block_size, x.dtype)
+                return torch.nn.functional.linear(x.detach(), w)
+
+    # Test both odd dims (160x256, repeat_interleave) and even block-divisible dims (256x256, fast view)
+    for (out_f, in_f), dtype, tol in [((160, 256), torch.float32, 1e-6), ((256, 256), torch.bfloat16, 2e-2)]:
+        mod = _MockFP8Linear(out_f=out_f, in_f=in_f, fail_orig=True)
+        assert _patch_frozen_fp8_linears_for_autograd(mod, emulate_no_grad=True) == 1
+
+        # Verify no_grad Ampere emulation bypasses sm_89+ kernel
+        x_ng = torch.randn(2, 6, in_f, dtype=dtype, requires_grad=False)
+        w_ref = _dequantize_fp8_weight_block(mod.weight, mod.weight_scale_inv, mod.block_size, dtype)
+        with torch.no_grad():
+            y_ng = mod(x_ng)
+            y_ng_ref = torch.nn.functional.linear(x_ng, w_ref)
+        assert torch.max(torch.abs(y_ng - y_ng_ref)).item() <= tol
+
+        # Verify autograd dL/dx
+        x = x_ng.detach().clone().requires_grad_(True)
+        x_ref = x.detach().clone().requires_grad_(True)
+        y = mod(x)
+        y_ref = torch.nn.functional.linear(x_ref, w_ref)
+        assert torch.max(torch.abs(y - y_ref)).item() <= tol
+
+        y.float().pow(2).mean().backward()
+        y_ref.float().pow(2).mean().backward()
+        assert x.grad is not None and x_ref.grad is not None
+        assert torch.max(torch.abs(x.grad - x_ref.grad)).item() <= tol
+
+    # Also verify _patch_fla_fused_norm_zero_centered strips zero_centered cleanly
+    from looped_gigachat4.model import _patch_fla_fused_norm_zero_centered
+
+    class _MockFusedRMSNormGated(torch.nn.Module):
+        def __init__(self, hidden_size: int, eps: float = 1e-5, activation: str = "swish"):
+            super().__init__()
+            self.hidden_size = hidden_size
+            self.eps = eps
+            self.activation = activation
+
+        def forward(self, x, g=None, residual=None, prenorm=False, residual_in_fp32=False):
+            return x
+
+    assert _patch_fla_fused_norm_zero_centered(_MockFusedRMSNormGated)
+    m_zc = _MockFusedRMSNormGated(128, eps=1e-6, activation="sigmoid", zero_centered=False)
+    assert m_zc.activation == "sigmoid" and m_zc._looped_zero_centered is False
+    probe = torch.ones(2, 128)
+    assert torch.equal(m_zc(probe, probe), probe)
+
+    # Verify _assert_gated_norms_intact catches LigerRMSNorm hijacking of GatedNorm
+    import types
+    from looped_gigachat4.model import _assert_gated_norms_intact
+
+    class _MockGatedNorm(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gate_up_projection = torch.nn.Linear(16, 4, bias=False)
+            self.gate_down_projection = torch.nn.Linear(4, 16, bias=False)
+
+        def forward(self, x):
+            return x
+
+    gn = _MockGatedNorm()
+    _assert_gated_norms_intact(gn)
+
+    def _fake_liger(self, x):
+        return x
+
+    _fake_liger.__module__ = "_liger_kernels_cuda_deadbeef.layers"
+    gn.forward = types.MethodType(_fake_liger, gn)
+    with pytest.raises(RuntimeError, match="hijacked by hub kernel"):
+        _assert_gated_norms_intact(gn)
+
+
+def test_gate_f6_nvfp4_and_grouped_mm_moe_parity_and_autograd() -> None:
+    """Gate 6: Exact forward + dL/dx backward parity for grouped-MM MoE, NVFP4 E2M1 unpack, and compiled GatedNorm."""
+    from looped_gigachat4.mini_gigachat4 import MiniGigaChat4Config, MiniGigaChat4MoE
+    from looped_gigachat4.model import (
+        _FrozenGroupedSwiGLUMoEFn,
+        _NVFP4_E2M1_VALUES,
+        _assert_gated_norms_intact,
+        _dequant_nvfp4_3d,
+        _dispatch_grouped_tokens,
+        _enable_nvfp4_moe_on_module,
+        _get_nvfp4_byte_lut,
+        enable_compiled_gated_norm,
+    )
+
+    torch.manual_seed(123)
+    cfg = MiniGigaChat4Config(
+        hidden_size=32,
+        moe_intermediate_size=16,
+        n_routed_experts=6,
+        n_shared_experts=1,
+        num_experts_per_tok=2,
+        swiglu_limit=10.0,
+    )
+    moe_ref = MiniGigaChat4MoE(cfg)
+    for p in moe_ref.parameters():
+        p.requires_grad_(False)
+
+    # 1. Verify _FrozenGroupedSwiGLUMoEFn matches reference MiniGigaChat4MoE forward & dL/dx (including swiglu_limit clamp + empty expert!)
+    x_in = (torch.randn(10, 32) * 4.0).requires_grad_(True)
+    # Force expert 3 to receive 0 tokens (empty group edge case!)
+    topk_idx = torch.tensor(
+        [[0, 1], [2, 4], [5, 0], [1, 2], [4, 5], [0, 2], [1, 4], [5, 1], [2, 0], [4, 0]],
+        dtype=torch.long,
+    )
+    topk_w = torch.rand(10, 2) * 2.5
+
+    ref_out = moe_ref.moe(x_in, topk_idx, topk_w)
+    w_gu = torch.stack(
+        [torch.cat([e.gate_proj.weight.data, e.up_proj.weight.data], dim=0) for e in moe_ref.experts],
+        dim=0,
+    ).contiguous()
+    w_dn = torch.stack([e.down_proj.weight.data for e in moe_ref.experts], dim=0).contiguous()
+
+    x_grp = x_in.detach().clone().requires_grad_(True)
+    x_s, s_tok, s_w, offs = _dispatch_grouped_tokens(x_grp, topk_idx, topk_w, 6)
+    out_s = _FrozenGroupedSwiGLUMoEFn.apply(x_s, w_gu, w_dn, offs, 10.0)
+    grp_out = torch.zeros_like(x_grp)
+    grp_out.index_add_(0, s_tok, out_s * s_w.unsqueeze(-1))
+
+    assert torch.max(torch.abs(ref_out - grp_out)).item() < 1e-5
+    loss_w = torch.randn_like(ref_out)
+    (ref_out * loss_w).sum().backward()
+    (grp_out * loss_w).sum().backward()
+    assert torch.max(torch.abs(x_in.grad - x_grp.grad)).item() < 1e-5
+
+    # 2. Verify exact NVFP4 E2M1 nibble packing/dequant + _enable_nvfp4_moe_on_module forward & dL/dx
+    E, I, D = 6, 16, 32
+    nib_gu = torch.randint(0, 16, (E, 2 * I, D), dtype=torch.long)
+    gu_packed = (nib_gu[..., 0::2] | (nib_gu[..., 1::2] << 4)).to(torch.uint8)
+    gu_scale = (torch.rand(E, 2 * I, D // 16) * 4.0 + 0.5).to(torch.float8_e4m3fn)
+    gu_inv_gs = (torch.rand(E, 2, 1, 1) * 0.05 + 0.01)
+
+    nib_dn = torch.randint(0, 16, (E, D, I), dtype=torch.long)
+    dn_packed = (nib_dn[..., 0::2] | (nib_dn[..., 1::2] << 4)).to(torch.uint8)
+    dn_scale = (torch.rand(E, D, I // 16) * 4.0 + 0.5).to(torch.float8_e4m3fn)
+    dn_inv_gs = (torch.rand(E, 1, 1) * 0.05 + 0.01)
+
+    lut = _get_nvfp4_byte_lut(torch.device("cpu"), torch.float32)
+    w_gu_deq = _dequant_nvfp4_3d(gu_packed, gu_scale, gu_inv_gs, lut)
+    w_dn_deq = _dequant_nvfp4_3d(dn_packed, dn_scale, dn_inv_gs, lut)
+
+    # Check bit-exactness against explicit manual formula
+    e2m1 = torch.tensor(_NVFP4_E2M1_VALUES, dtype=torch.float32)
+    manual_gate = e2m1[nib_gu[:, :I, :]] * gu_scale[:, :I, :].float().repeat_interleave(16, dim=-1) * gu_inv_gs[:, 0, :, :]
+    assert torch.max(torch.abs(w_gu_deq[:, :I, :] - manual_gate)).item() < 1e-6
+
+    # Copy exact dequantized weights into reference MoE & compare against NVFP4 module
+    moe_nv_ref = MiniGigaChat4MoE(cfg)
+    with torch.no_grad():
+        for i, e in enumerate(moe_nv_ref.experts):
+            e.gate_proj.weight.copy_(w_gu_deq[i, :I])
+            e.up_proj.weight.copy_(w_gu_deq[i, I:])
+            e.down_proj.weight.copy_(w_dn_deq[i])
+    for p in moe_nv_ref.parameters():
+        p.requires_grad_(False)
+
+    moe_nv = copy.deepcopy(moe_nv_ref)
+    moe_nv.experts = torch.nn.ModuleList()
+    _enable_nvfp4_moe_on_module(moe_nv, gu_packed, gu_scale, gu_inv_gs, dn_packed, dn_scale, dn_inv_gs, swiglu_limit=10.0)
+
+    x1 = (torch.randn(8, D) * 3.0).requires_grad_(True)
+    x2 = x1.detach().clone().requires_grad_(True)
+    y1 = moe_nv_ref.moe(x1, topk_idx[:8], topk_w[:8])
+    y2 = moe_nv.moe(x2, topk_idx[:8], topk_w[:8])
+    assert torch.max(torch.abs(y1 - y2)).item() < 1e-5
+    gw = torch.randn_like(y1)
+    (y1 * gw).sum().backward()
+    (y2 * gw).sum().backward()
+    assert torch.allclose(x1.grad, x2.grad, rtol=1e-5, atol=1e-5)
+
+    # 3. Verify enable_compiled_gated_norm preserves exact GigaChat4GatedNorm math & passes _assert_gated_norms_intact
+    class _RealStyleGatedNorm(torch.nn.Module):
+        def __init__(self, d: int = 32):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.ones(d))
+            self.variance_epsilon = 1e-6
+            self.layernorm_gating_weight = 2.0
+            self.gate_up_projection = torch.nn.Linear(d, 8, bias=False)
+            self.gate_down_projection = torch.nn.Linear(8, d, bias=False)
+
+        def forward(self, x):
+            dt = x.dtype
+            h = x.float()
+            h = (h * torch.rsqrt(h.pow(2).mean(-1, keepdim=True) + self.variance_epsilon) * self.weight.float()).to(dt)
+            gh = torch.nn.functional.linear(h, self.gate_up_projection.weight.to(dt))
+            gh = torch.nn.functional.silu(gh.float()).to(dt)
+            gh = torch.nn.functional.linear(gh, self.gate_down_projection.weight.to(dt))
+            gh = torch.sigmoid(gh.float()).to(dt)
+            return (h * self.layernorm_gating_weight * gh).to(dt)
+
+    gn_ref = _RealStyleGatedNorm(32)
+    gn_opt = copy.deepcopy(gn_ref)
+    assert enable_compiled_gated_norm(gn_opt) == 1
+    _assert_gated_norms_intact(gn_opt)
+    x_gn = torch.randn(2, 5, 32)
+    assert torch.max(torch.abs(gn_ref(x_gn) - gn_opt(x_gn))).item() < 1e-6
+
+
+def _make_mini_v2_pair(
+    seed: int = 42,
+    grad_checkpoint: bool = True,
+    loop_cd_omega: float = 0.0,
+    fast_moe_dispatch: bool = True,
+) -> tuple[MiniGigaChat4ForCausalLM, LoopedGigaChat4]:
+    torch.manual_seed(seed)
+    mcfg = MiniGigaChat4Config(
+        vocab_size=256,
+        hidden_size=48,
+        intermediate_size=96,
+        moe_intermediate_size=24,
+        num_hidden_layers=12,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        n_shared_experts=1,
+        n_routed_experts=6,
+        kv_lora_rank=12,
+        q_lora_rank=24,
+        qk_rope_head_dim=8,
+        qk_nope_head_dim=8,
+        v_head_dim=8,
+        qk_head_dim=16,
+        num_experts_per_tok=2,
+        first_k_dense_replace=1,
+        full_attention_layers=[3, 7, 11],
+        linear_key_head_dim=8,
+        linear_value_head_dim=8,
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        index_n_heads=4,
+        index_head_dim=8,
+        index_topk=8,
+    )
+    stock = MiniGigaChat4ForCausalLM(mcfg)
+    stock.eval()
+    base_copy = copy.deepcopy(stock)
+
+    lcfg = GigaChat4LoopConfig.v2_preset(
+        core_start=4,
+        core_end=8,
+        num_passes=3,
+        mixer_rank=16,
+        entry_rank=16,
+        lora_rank=4,
+        lora_alpha=8.0,
+        router_lora_rank=4,
+        coda_lora_rank=4,
+        coda_lora_layers=4,
+        depth_attn_rank=12,
+        mhc_num_streams=2,
+        pass_specific_lora_rank=2,
+        enable_dflash_bridges=True,
+        dflash_bridge_rank=8,
+        dflash_tap_layers=(1, 4, 7, 10),
+        grad_checkpoint=grad_checkpoint,
+        max_passes=6,
+        loop_cd_omega=loop_cd_omega,
+        think_start_id=250,
+        think_end_id=251,
+    )
+    looped = LoopedGigaChat4(base_copy, lcfg, fast_moe_dispatch=fast_moe_dispatch)
+    return stock, looped
+
+
+def test_gate_f7_v2_arch_exact_step0_identity_birkhoff_and_grad_parity(tmp_path: Path) -> None:
+    """Gate 7: Full v2 arch (Adaptive SwiGLU, DepthAttnRes, mHC Sinkhorn, Pass-LoRA, Router STE/Bias)."""
+    import json
+    from looped_gigachat4.modules import sinkhorn_knopp
+
+    # 1. Birkhoff Polytope verification (row sums == 1, col sums == 1, spectral norm <= 1)
+    for k in (2, 4):
+        mat = sinkhorn_knopp(torch.randn(k, k) * 3.0, n_iters=25)
+        assert (mat > 0).all()
+        assert torch.allclose(mat.sum(dim=-1), torch.ones(k), atol=1e-4)
+        assert torch.allclose(mat.sum(dim=-2), torch.ones(k), atol=1e-4)
+        sv_max = float(torch.linalg.svdvals(mat).max().item())
+        assert sv_max <= 1.0 + 1e-4, f"Expected spectral norm <= 1, got {sv_max}"
+
+    # 2. Exact Step-0 bit-tight identity across T=1,2,3,4 past index_topk=8
+    ids = torch.randint(3, 240, (1, 18), dtype=torch.long)
+    stock_ex, looped_ex = _make_mini_v2_pair(seed=41, fast_moe_dispatch=False)
+    looped_ex.eval()
+    with torch.no_grad():
+        ref_logits = stock_ex(ids).logits
+        for T in (1, 2, 3, 4):
+            got = looped_ex(ids, num_passes=T)
+            diff = torch.max(torch.abs(ref_logits - got)).item()
+            assert diff < 1e-6, f"v2 Step-0 identity violated at T={T}: max |dlogit|={diff}"
+
+    # 3. 1-to-1 trainable param mapping + zero dead params + grad_ckpt parity + save/load v2
+    _, m_full = _make_mini_v2_pair(seed=43, grad_checkpoint=False)
+    _perturb_all_adapters(m_full, scale=0.05, seed=77)
+    canon = m_full.canonical_trainable_params()
+    mod_t = [p for p in m_full.parameters() if p.requires_grad]
+    assert len(canon) == len(mod_t) and {id(p) for p in canon.values()} == {id(p) for p in mod_t}
+
+    m_ckpt = copy.deepcopy(m_full)
+    m_ckpt.cfg.grad_checkpoint = True
+
+    targets = ids[:, 6:]
+    ce_slice = slice(5, -1)
+    weights = pass_weights(3, final_only=False)
+    active = [p for p, w in enumerate(weights) if w > 0.0]
+
+    taps = (1, 4, 7, 10)
+    with torch.no_grad():
+        _, s0_ref, stem_ref, aux_ref = m_full.compute_stem(ids, capture_layers=taps)
+        _, coda_ref = m_full.head_from_core(
+            s0_ref, aux_ref, ablate_coda_lora=True, apply_bridge=False, logit_slice=ce_slice, skip_lm_head=True, capture_layers=taps
+        )
+        ref_taps = {**stem_ref, **coda_ref}
+
+    for m in (m_full, m_ckpt):
+        m.train()
+        m.zero_grad()
+        anchor, s0, stem_c, aux = m.compute_stem(ids, capture_layers=taps, capture_router_stats=True)
+        heads, cur_taps = m.forward_from_stem(
+            anchor, s0, aux, num_passes=3, deep_supervision=True, decode_passes=active,
+            logit_slice=ce_slice, skip_lm_head=True, capture_layers=taps, stem_captured=stem_c,
+            capture_router_stats=True, keep_router_probs_grad=True,
+        )
+        loss = sum(weights[p] * m.chunked_lm_ce_loss(heads[p], targets, chunk_size=4) for p in active)
+        loss = loss + 0.05 * dflash_tap_alignment_loss(cur_taps, ref_taps, taps, core_start=4)
+        loss.backward()
+
+    for k, p_f in m_full.canonical_trainable_params().items():
+        p_c = m_ckpt.canonical_trainable_params()[k]
+        assert p_f.grad is not None and p_c.grad is not None, f"Missing grad for v2 param {k}"
+        assert torch.isfinite(p_f.grad).all() and torch.isfinite(p_c.grad).all()
+        assert p_f.grad.abs().max().item() > 0.0, f"Zero grad on v2 param {k}"
+        assert torch.max(torch.abs(p_f.grad - p_c.grad)).item() < 1e-4, f"v2 grad_ckpt mismatch on {k}"
+
+    ckpt = tmp_path / "v2_adapter.safetensors"
+    m_full.save_adapters(ckpt)
+    meta = json.loads(ckpt.with_suffix(".json").read_text(encoding="utf-8"))
+    assert meta["version"] == 2
+    _, m_re = _make_mini_v2_pair(seed=43, grad_checkpoint=False)
+    m_re.load_adapters(ckpt, strict=True)
+    m_full.eval()
+    m_re.eval()
+    with torch.no_grad():
+        assert torch.max(torch.abs(m_full(ids, num_passes=3) - m_re(ids, num_passes=3))).item() == 0.0
+
+
+def test_gate_f8_moe_router_ste_all_experts_grad_and_diversity_loss() -> None:
+    """Gate 8: STE router keeps bit-exact forward while routing gradients to ALL E experts + diversity loss."""
+    from looped_gigachat4.losses import router_pass_diversity_loss
+    from looped_gigachat4.mini_gigachat4 import MiniGigaChat4Config, MiniGigaChat4TopkRouter
+    from looped_gigachat4.modules import LoopedRouterWrapper, compute_router_jaccard
+
+    torch.manual_seed(99)
+    cfg = MiniGigaChat4Config(hidden_size=32, n_routed_experts=6, num_experts_per_tok=2)
+    base_r = MiniGigaChat4TopkRouter(cfg)
+
+    r_no_ste = LoopedRouterWrapper(copy.deepcopy(base_r), 32, 6, rank=4, max_extra_passes=4, use_ste=False, use_pass_bias=True)
+    r_ste = copy.deepcopy(r_no_ste)
+    r_ste.use_ste = True
+    with torch.no_grad():
+        r_no_ste.lora_b.normal_(0.0, 0.05)
+        r_ste.lora_b.copy_(r_no_ste.lora_b)
+
+    r_no_ste.train()
+    r_ste.train()
+    r_no_ste.set_pass_context(0, 1)
+    r_ste.set_pass_context(0, 1)
+
+    # Single token chooses exactly 2 of 6 experts -> 4 experts are unselected!
+    x = torch.randn(1, 1, 32)
+    idx_a, w_a = r_no_ste(x)
+    idx_b, w_b = r_ste(x)
+    assert torch.equal(idx_a, idx_b)
+    assert torch.max(torch.abs(w_a - w_b)).item() == 0.0, "STE changed forward topk_weights!"
+
+    # Backprop arbitrary loss on selected weights
+    target_w = torch.tensor([[1.0, -0.5]])
+    (w_a * target_w).sum().backward()
+    (w_b * target_w).sum().backward()
+
+    selected = set(idx_a[0].tolist())
+    unselected = [e for e in range(6) if e not in selected]
+    # Without STE, unselected expert rows of lora_b get strictly 0 gradient
+    for e in unselected:
+        assert r_no_ste.lora_b.grad[e].abs().max().item() == 0.0
+    # With STE, ALL unselected expert rows receive non-zero softmax competition gradients!
+    for e in unselected:
+        assert r_ste.lora_b.grad[e].abs().max().item() > 0.0, f"STE failed to send grad to unselected expert {e}"
+
+    # Verify Jaccard overlap math
+    j_same = compute_router_jaccard(torch.tensor([[0, 1]]), torch.tensor([[1, 0]]))
+    j_half = compute_router_jaccard(torch.tensor([[0, 1]]), torch.tensor([[1, 2]]))
+    j_none = compute_router_jaccard(torch.tensor([[0, 1]]), torch.tensor([[2, 3]]))
+    assert abs(j_same.item() - 1.0) < 1e-6
+    assert abs(j_half.item() - (1.0 / 3.0)) < 1e-6
+    assert abs(j_none.item() - 0.0) < 1e-6
+
+    # Verify router_pass_diversity_loss works identically under grad_checkpoint=True & False
+    _, m_div = _make_mini_v2_pair(seed=51, grad_checkpoint=True)
+    _perturb_all_adapters(m_div, scale=0.05, seed=11)
+    m_div.train()
+    ids = torch.randint(3, 240, (1, 14), dtype=torch.long)
+    anchor, s0, _, aux = m_div.compute_stem(ids, capture_router_stats=True)
+    _ = m_div.forward_from_stem(anchor, s0, aux, num_passes=3, capture_router_stats=True, keep_router_probs_grad=True)
+    rt = m_div.last_router_telemetry
+    assert rt["mean_jaccard"] is not None and 0.0 <= rt["mean_jaccard"] <= 1.0
+    div_l = router_pass_diversity_loss(rt["pass0_probs"], rt["extra_pass_probs"], target_cos=0.1)
+    assert div_l.requires_grad and div_l.item() > 0.0
+    div_l.backward()
+    assert any("mlp.gate" in k and p.grad is not None and p.grad.abs().max() > 0 for k, p in m_div.canonical_trainable_params().items())
+
+
+def test_gate_f9_error_gated_kl_monotonic_margin_and_truncated_bptt() -> None:
+    """Gate 9: Error-Gated KL weighting, Monotonic Pass-Margin loss, and Truncated BPTT."""
+    from looped_gigachat4.losses import (
+        compute_error_gated_kl_weights,
+        monotonic_pass_margin_loss,
+    )
+
+    # 1. Error-Gated KL weights decay on high-CE tokens and anchor easy low-CE tokens
+    ce_tok = torch.tensor([[0.05, 0.2, 2.0, 6.0]])
+    w = compute_error_gated_kl_weights(ce_tok, alpha=1.0, min_weight=0.05)
+    assert w[0, 0] > 0.90 and w[0, 3] <= 0.051
+    assert w[0, 0] > w[0, 1] > w[0, 2] > w[0, 3]
+
+    # Verify extract_topk_teacher_chunked(..., return_token_ce=True) + weighted chunked_sparse_kl_loss
+    torch.manual_seed(7)
+    proj = torch.nn.Linear(16, 32, bias=False)
+    h_ref = torch.randn(1, 8, 16)
+    h_stu = (h_ref + 0.3 * torch.randn_like(h_ref)).requires_grad_(True)
+    t_ids = torch.randint(0, 32, (1, 8))
+    ref_idx, ref_lp, ref_stop, ref_ce = extract_topk_teacher_chunked(
+        proj, h_ref, k=16, chunk_size=4, stop_token_id=31, targets=t_ids, return_token_ce=True
+    )
+    assert ref_ce is not None and ref_ce.shape == (1, 8) and (ref_ce >= 0).all()
+    tok_w = compute_error_gated_kl_weights(ref_ce, alpha=1.0)
+    kl_unw = chunked_sparse_kl_loss(proj, h_stu, ref_idx, ref_lp, chunk_size=4, stop_token_id=31, ref_stop_lp=ref_stop, lam_stop=0.5, use_checkpoint=False)
+    kl_w = chunked_sparse_kl_loss(proj, h_stu, ref_idx, ref_lp, chunk_size=4, stop_token_id=31, ref_stop_lp=ref_stop, lam_stop=0.5, token_weights=tok_w, use_checkpoint=False)
+    assert kl_w.item() <= kl_unw.item() + 1e-5
+    kl_w.backward()
+    assert h_stu.grad is not None and h_stu.grad.abs().max().item() > 0.0
+
+    # 2. Monotonic Pass-Margin Loss
+    ce0 = torch.tensor(2.0)
+    ce1 = torch.tensor(1.9, requires_grad=True)
+    ce2_worse = torch.tensor(2.1, requires_grad=True)
+    l_bad = monotonic_pass_margin_loss([ce1, ce2_worse], ref_ce0=ce0, margin=0.05)
+    assert l_bad.item() > 0.0
+    l_bad.backward()
+    assert ce2_worse.grad is not None and ce2_worse.grad.item() > 0.0
+
+    ce1_ok = torch.tensor(1.5, requires_grad=True)
+    ce2_ok = torch.tensor(1.2, requires_grad=True)
+    l_good = monotonic_pass_margin_loss([ce1_ok, ce2_ok], ref_ce0=ce0, margin=0.05)
+    assert l_good.item() == 0.0
+
+    # 3. Truncated BPTT matches full forward outputs and backprops cleanly at T=4
+    _, m_tb = _make_mini_v2_pair(seed=61, grad_checkpoint=True)
+    _perturb_all_adapters(m_tb, scale=0.04, seed=19)
+    ids = torch.randint(3, 240, (1, 14), dtype=torch.long)
+    m_tb.eval()
+    with torch.no_grad():
+        anchor, s0, _, aux = m_tb.compute_stem(ids)
+        out_full = m_tb.forward_from_stem(anchor, s0, aux, num_passes=4, truncate_bptt_passes=0)
+        out_trunc = m_tb.forward_from_stem(anchor, s0, aux, num_passes=4, truncate_bptt_passes=1)
+    assert torch.max(torch.abs(out_full - out_trunc)).item() == 0.0
+
+    m_tb.train()
+    m_tb.zero_grad()
+    h_tb = m_tb.forward_from_stem(anchor, s0, aux, num_passes=4, logit_slice=slice(4, -1), skip_lm_head=True, truncate_bptt_passes=1)
+    loss_tb = m_tb.chunked_lm_ce_loss(h_tb, ids[:, 5:], chunk_size=4)
+    loss_tb.backward()
+    assert any(p.grad is not None and p.grad.abs().max() > 0 for p in m_tb.canonical_trainable_params().values())
+
+
+def test_gate_f10_loopspec_exact_parity_and_adaptive_loopcd() -> None:
+    """Gate 10: LoopSpec (T=1 draft -> T=3 parallel verify) matches standard T=3 token-for-token + Adaptive LoopCD."""
+    from looped_gigachat4.modules import apply_loop_cd_hidden
+
+    # 1. Adaptive LoopCD-Hidden suppresses settled zero-velocity tokens while extrapolating active tokens
+    m_ref = torch.ones(1, 2, 16)
+    m_fin = m_ref.clone()
+    alt = torch.tensor([1.0 if i % 2 == 0 else -1.0 for i in range(16)])
+    m_fin[0, 0] = m_ref[0, 0] + 1e-3 * alt  # settled token (velocity ~ 0)
+    m_fin[0, 1] = m_ref[0, 1] + 0.5 * alt   # active non-collinear reasoning token
+    out_static = apply_loop_cd_hidden(m_fin, m_ref, omega=0.2, adaptive=False)
+    out_adapt = apply_loop_cd_hidden(m_fin, m_ref, omega=0.2, adaptive=True, vel_scale=0.15)
+    assert torch.linalg.norm(out_adapt[0, 0] - m_fin[0, 0]) < torch.linalg.norm(out_static[0, 0] - m_fin[0, 0])
+    assert torch.linalg.norm(out_adapt[0, 1] - m_fin[0, 1]) > 0.05
+
+    # 2. Greedy LoopSpec exact parity vs standard T=3 decode past index_topk=8 with <think>...</think> + Adaptive LoopCD
+    _, looped = _make_mini_v2_pair(seed=73, grad_checkpoint=False, loop_cd_omega=0.15)
+    _perturb_all_adapters(looped, scale=0.05, seed=31)
+    looped.eval()
+
+    prompt = torch.tensor([[1, 12, 250, 20, 31, 42, 53, 64, 75, 86]], dtype=torch.long)  # S=10 > index_topk=8
+    std_ids, std_fin = looped.generate_tokens(
+        prompt, max_new_tokens=14, num_passes=3, temperature=0.0, loop_cd_omega=0.15, loop_cd_adaptive=True
+    )
+    ls_ids, ls_fin, ls_stats = looped.generate_tokens_loopspec(
+        prompt, max_new_tokens=14, num_passes=3, draft_passes=1, draft_k=4,
+        temperature=0.0, loop_cd_omega=0.15, loop_cd_adaptive=True,
+    )
+    assert std_fin == ls_fin
+    assert torch.equal(std_ids, ls_ids), f"LoopSpec greedy mismatch!\nstd={std_ids.tolist()}\nls ={ls_ids.tolist()}"
+    assert ls_stats["verify_calls"] > 0 and ls_stats["drafted"] > 0
+
+    # 3. Sampling LoopSpec executes cleanly end-to-end
+    torch.manual_seed(7)
+    s_ids, s_fin, s_stats = looped.generate_tokens_loopspec(
+        prompt, max_new_tokens=10, num_passes=3, draft_passes=1, draft_k=3,
+        temperature=0.8, top_p=0.9, loop_cd_omega=0.15, loop_cd_adaptive=True,
+    )
+    assert s_ids.shape[1] > prompt.shape[1] and s_fin in ("stop", "length") and s_stats["verify_calls"] > 0

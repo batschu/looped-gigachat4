@@ -1,0 +1,54 @@
+{
+  "version": "v2_curated",
+  "tokenizer": "ai-sage/GigaChat4-37B-A4B",
+  "count_2k": 4901,
+  "count_4k": 8827,
+  "rlvr_pool_count": 1780,
+  "direct_count_4k": 2950,
+  "think_count_4k": 5877,
+  "dropped_benchmark_contaminated": 0,
+  "dropped_duplicates": 1809,
+  "dropped_over_4k_or_short": 2288,
+  "tokens_2k": {
+    "p10": 314,
+    "p50": 749,
+    "p90": 1786,
+    "p95": 1928
+  },
+  "tokens_4k": {
+    "p10": 408,
+    "p50": 1788,
+    "p90": 3591,
+    "p95": 3837
+  },
+  "buckets_4k": {
+    "hard_math_science": 2314,
+    "coding_verified": 3264,
+    "bugfix_repair": 1488,
+    "direct_retention": 1761
+  },
+  "sources_4k": {
+    "open-r1/OpenR1-Math-220k": 1370,
+    "KodCode/KodCode-V1-SFT-R1": 1995,
+    "SWE-bench/SWE-smith-trajectories": 1376,
+    "open-thoughts/OpenThoughts3-1.2M:science": 926,
+    "synthetic_latent_trace": 400,
+    "KodCode/KodCode-V1-SFT-R1:direct": 630,
+    "nvidia/OpenCodeReasoning": 1239,
+    "newfacade/LeetCodeDataset:direct": 699,
+    "synthetic_6family_bugfix": 112,
+    "direct_retention_bank": 32,
+    "open-thoughts/OpenThoughts3-1.2M:math": 18,
+    "open-thoughts/OpenThoughts3-1.2M:code": 30
+  },
+  "rlvr_sources": {
+    "newfacade/LeetCodeDataset": 699,
+    "KodCode/KodCode-V1-SFT-R1": 1000,
+    "synthetic_6family_bugfix": 81
+  },
+  "sizes_mb": {
+    "sft_train_2k.jsonl": 17.5,
+    "sft_train_4k.jsonl": 59.62,
+    "rlvr_pool.jsonl": 14.52
+  }
+}

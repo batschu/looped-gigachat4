@@ -1,0 +1,29 @@
+# Python & test caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# Local caches, training runs, checkpoints & large bundles
+.cache/
+runs/
+*.safetensors
+*.pt
+*.pth
+*.bin
+*.parquet
+colab_bundle.zip
+
+# Large generated datasets (reproducible via scripts/build_dataset_v2.py)
+data/stage1_v2/*.jsonl
+
+# OS / IDE files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

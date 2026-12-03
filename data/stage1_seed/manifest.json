@@ -1,0 +1,12 @@
+{
+  "tokenizer": "ai-sage/GigaChat4-37B-A4B",
+  "count_2k": 490,
+  "count_4k": 490,
+  "dropped_over_4k": 0,
+  "direct_count_4k": 118,
+  "think_count_4k": 372,
+  "tokens_2k_p50": 373,
+  "tokens_2k_p95": 445,
+  "tokens_4k_p50": 373,
+  "tokens_4k_p95": 445
+}

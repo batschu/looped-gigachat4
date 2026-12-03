@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "looped-gigachat4"
+version = "0.1.0"
+description = "Frozen-trunk recurrent-depth (Looped) adapter trainer & inference toolkit for ai-sage/GigaChat4-37B-A4B"
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.5.0",
+    "safetensors>=0.4.3",
+    "transformers>=4.57.0",
+    "huggingface_hub>=0.26.0",
+    "tokenizers>=0.20.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+colab = [
+    "accelerate>=1.0.0",
+    "datasets>=3.0.0",
+    "pyarrow>=17.0.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["looped_gigachat4*", "sglang_looped_gigachat4*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
