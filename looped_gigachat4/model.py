@@ -532,6 +532,40 @@ def _dispatch_grouped_tokens(
     return x_sorted, sorted_tokens, sorted_weights, offs
 
 
+def _dispatch_grouped_tokens_det(
+    hidden_states: torch.Tensor,
+    topk_indices: torch.Tensor,
+    num_experts: int,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Deterministic zero-sync expert dispatch returning ``(x_sorted, inv_order, offs)``."""
+    n_tokens, top_k = topk_indices.shape
+    flat_experts = topk_indices.reshape(-1)
+    flat_tokens = (
+        torch.arange(n_tokens, device=hidden_states.device)
+        .unsqueeze(1)
+        .expand(n_tokens, top_k)
+        .reshape(-1)
+    )
+    order = torch.argsort(flat_experts, stable=True)
+    inv_order = torch.empty_like(order)
+    inv_order[order] = torch.arange(order.numel(), device=order.device)
+    offs = torch.bincount(flat_experts, minlength=num_experts).cumsum(0, dtype=torch.int32)
+    x_sorted = hidden_states[flat_tokens[order]].contiguous()
+    return x_sorted, inv_order, offs
+
+
+def _combine_grouped_tokens_det(
+    out_sorted: torch.Tensor,
+    inv_order: torch.Tensor,
+    topk_weights: torch.Tensor,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Bit-exact deterministic MoE combine (eliminates CUDA ``index_add_`` atomicAdd drift!)."""
+    n_tokens, top_k = topk_weights.shape
+    out_unsorted = out_sorted.index_select(0, inv_order).view(n_tokens, top_k, -1).to(dtype=topk_weights.dtype)
+    return (out_unsorted * topk_weights.unsqueeze(-1)).sum(dim=1).to(dtype=out_dtype)
+
+
 def _enable_nvfp4_moe_on_module(
     moe_mod: nn.Module,
     gu_packed: torch.Tensor,
@@ -590,20 +624,15 @@ def _enable_nvfp4_moe_on_module(
                         out.index_select(0, inv_e).to(dtype=topk_weights.dtype) * topk_weights[0].unsqueeze(-1)
                     ).sum(dim=0, keepdim=True)
                     return final.to(dtype=hidden_states.dtype)
-                x_sorted, sorted_tokens, sorted_weights, offs = _dispatch_grouped_tokens(
-                    hidden_states, inv_e.view_as(topk_indices), topk_weights, n_act
+                x_sorted, inv_order, offs = _dispatch_grouped_tokens_det(
+                    hidden_states, inv_e.view_as(topk_indices), n_act
                 )
                 gu = _grouped_mm_op(x_sorted, w_gu.transpose(1, 2), offs)
                 act = _swiglu_limit_fwd(gu, self_moe._nvfp4_swiglu_limit)
                 out_sorted = _grouped_mm_op(act, w_dn.transpose(1, 2), offs)
-                weighted = out_sorted.to(dtype=topk_weights.dtype) * sorted_weights.unsqueeze(-1)
-                final = torch.zeros_like(hidden_states, dtype=topk_weights.dtype)
-                final.index_add_(0, sorted_tokens, weighted)
-                return final.to(dtype=hidden_states.dtype)
+                return _combine_grouped_tokens_det(out_sorted, inv_order, topk_weights, hidden_states.dtype)
 
-        x_sorted, sorted_tokens, sorted_weights, offs = _dispatch_grouped_tokens(
-            hidden_states, topk_indices, topk_weights, num_e
-        )
+        x_sorted, inv_order, offs = _dispatch_grouped_tokens_det(hidden_states, topk_indices, num_e)
         out_sorted = _FrozenNVFP4GroupedSwiGLUMoEFn.apply(
             x_sorted,
             self_moe._nvfp4_gu_packed,
@@ -615,10 +644,7 @@ def _enable_nvfp4_moe_on_module(
             offs,
             self_moe._nvfp4_swiglu_limit,
         )
-        weighted = out_sorted.to(dtype=topk_weights.dtype) * sorted_weights.unsqueeze(-1)
-        final = torch.zeros_like(hidden_states, dtype=topk_weights.dtype)
-        final.index_add_(0, sorted_tokens, weighted)
-        return final.to(dtype=hidden_states.dtype)
+        return _combine_grouped_tokens_det(out_sorted, inv_order, topk_weights, hidden_states.dtype)
 
     moe_mod._orig_moe = moe_mod.moe
     moe_mod.moe = types.MethodType(_nvfp4_moe, moe_mod)
@@ -674,8 +700,8 @@ def _enable_grouped_mm_moe_on_module(moe_mod: nn.Module) -> bool:
     moe_mod._grouped_swiglu_limit = swiglu_limit
 
     def _grouped_moe(self_moe, hidden_states: torch.Tensor, topk_indices: torch.Tensor, topk_weights: torch.Tensor) -> torch.Tensor:
-        x_sorted, sorted_tokens, sorted_weights, offs = _dispatch_grouped_tokens(
-            hidden_states, topk_indices, topk_weights, self_moe._grouped_num_experts
+        x_sorted, inv_order, offs = _dispatch_grouped_tokens_det(
+            hidden_states, topk_indices, self_moe._grouped_num_experts
         )
         out_sorted = _FrozenGroupedSwiGLUMoEFn.apply(
             x_sorted,
@@ -684,10 +710,7 @@ def _enable_grouped_mm_moe_on_module(moe_mod: nn.Module) -> bool:
             offs,
             self_moe._grouped_swiglu_limit,
         )
-        weighted = out_sorted.to(dtype=topk_weights.dtype) * sorted_weights.unsqueeze(-1)
-        final = torch.zeros_like(hidden_states, dtype=topk_weights.dtype)
-        final.index_add_(0, sorted_tokens, weighted)
-        return final.to(dtype=hidden_states.dtype)
+        return _combine_grouped_tokens_det(out_sorted, inv_order, topk_weights, hidden_states.dtype)
 
     moe_mod._orig_moe = moe_mod.moe
     moe_mod.moe = types.MethodType(_grouped_moe, moe_mod)
