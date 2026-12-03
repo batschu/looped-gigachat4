@@ -153,6 +153,12 @@ def main() -> None:
     from transformers import AutoTokenizer
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if args.adapter and Path(args.adapter).with_suffix(".json").exists():
+        meta = json.loads(Path(args.adapter).with_suffix(".json").read_text(encoding="utf-8"))
+        cfg = GigaChat4LoopConfig.from_dict(meta["loop_config"])
+    else:
+        cfg = GigaChat4LoopConfig()
+
     tok = AutoTokenizer.from_pretrained(args.model, trust_remote_code=True)
     base = load_gigachat4_base(
         args.model,
@@ -161,12 +167,9 @@ def main() -> None:
         device=device,
         load_in_4bit=args.load_in_4bit,
         compile_gated_norm=args.compile_gated_norm,
+        core_start=cfg.core_start,
+        core_end=cfg.core_end,
     )
-    if args.adapter and Path(args.adapter).with_suffix(".json").exists():
-        meta = json.loads(Path(args.adapter).with_suffix(".json").read_text(encoding="utf-8"))
-        cfg = GigaChat4LoopConfig.from_dict(meta["loop_config"])
-    else:
-        cfg = GigaChat4LoopConfig()
 
     model = LoopedGigaChat4(base, cfg)
     if args.adapter:

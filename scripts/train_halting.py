@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import json
 import random
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -227,6 +228,7 @@ def main() -> None:
     ap.add_argument("--kl-tol", type=float, default=0.0, help="Optional KL agreement tolerance alongside top-1 match")
     ap.add_argument("--threshold", type=float, default=0.70)
     ap.add_argument("--out", default="runs/halting/halting_head.safetensors")
+    ap.add_argument("--backup-dir", default=None, help="Optional backup directory (e.g. Google Drive) to mirror saved head")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--mini-smoke", action="store_true")
     args = ap.parse_args()
@@ -284,6 +286,11 @@ def main() -> None:
         from transformers import AutoTokenizer
 
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        if args.adapter and Path(args.adapter).with_suffix(".json").exists():
+            meta = json.loads(Path(args.adapter).with_suffix(".json").read_text(encoding="utf-8"))
+            cfg = GigaChat4LoopConfig.from_dict(meta["loop_config"])
+        else:
+            cfg = GigaChat4LoopConfig()
         tok = AutoTokenizer.from_pretrained(args.model, trust_remote_code=True)
         base = load_gigachat4_base(
             args.model,
@@ -292,12 +299,9 @@ def main() -> None:
             device=device,
             load_in_4bit=args.load_in_4bit,
             compile_gated_norm=args.compile_gated_norm,
+            core_start=cfg.core_start,
+            core_end=cfg.core_end,
         )
-        if args.adapter and Path(args.adapter).with_suffix(".json").exists():
-            meta = json.loads(Path(args.adapter).with_suffix(".json").read_text(encoding="utf-8"))
-            cfg = GigaChat4LoopConfig.from_dict(meta["loop_config"])
-        else:
-            cfg = GigaChat4LoopConfig()
         model = LoopedGigaChat4(base, cfg)
         if args.adapter:
             model.load_adapters(args.adapter, strict=False)
@@ -347,6 +351,13 @@ def main() -> None:
     )
     out_p = Path(args.out)
     head.save_checkpoint(out_p)
+    if args.backup_dir:
+        bdir = Path(args.backup_dir)
+        bdir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(out_p, bdir / out_p.name)
+        meta_p = out_p.with_suffix(".json")
+        if meta_p.exists():
+            shutil.copy2(meta_p, bdir / meta_p.name)
     metrics["wall_sec"] = round(time.time() - t0, 2)
     metrics["saved"] = str(out_p)
     print(f"[halting] DONE -> {json.dumps(metrics)}", flush=True)

@@ -2,7 +2,7 @@
 
 Frozen-trunk **Recurrent-Depth („Looped“) Adapter**-Toolkit für **`ai-sage/GigaChat4-37B-A4B`** (BF16, FP8 **und** lokales 24-GB-NVFP4 via `primitive-ai/GigaChat4-37B-A4B-NVFP4` mit `torch._grouped_mm` + Pinned-RAM Smart-Offload + kompiliertem `GigaChat4GatedNorm`).
 
-Entwickelt auf Basis der exakten Invarianten aus [`jasontitus/loopedqwen`](https://github.com/jasontitus/loopedqwen) und [`alesha-pro/Looped-Qwen3.8-Flash-Next`](https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next) — erweitert um **v2-Architektur-, MoE-Routing-, Loss- und Self-Speculative-Inferenz-Upgrades (Prioritäten 1–4)**.
+Entwickelt auf Basis der exakten Invarianten aus [`jasontitus/loopedqwen`](https://github.com/jasontitus/loopedqwen) und [`alesha-pro/Looped-Qwen3.8-Flash-Next`](https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next) — erweitert um **v2-Architektur-, MoE-Routing-, Loss-, Self-Speculative-Inferenz- und Post-Hoc-Halting-Upgrades (Prioritäten 1–5)**.
 
 ---
 
@@ -76,12 +76,14 @@ python scripts/eval_looped.py \
 
 python scripts/train_stage2_rlvr.py \
   --model primitive-ai/GigaChat4-37B-A4B-NVFP4 \
+  --compile-gated-norm \
   --stage1-ckpt runs/v2_stage1a_2k/ckpt_600.safetensors \
   --rlvr-pool data/stage1_v2/rlvr_pool.jsonl \
-  --frontier-k 4 --frontier-max-pass 0.75 --cot-compression-weight 0.15
+  --frontier-k 2 --frontier-max-pass 0.50 \
+  --cot-compression-weight 0.15 --loopspec-rollouts --draft-k 4
 ```
 
 ## Colab-Notebooks
 
-- `notebooks/colab_rtx6000_looped_gigachat4.ipynb` — BF16 / FP8 Pipeline für Colab G4 (RTX PRO 6000, 96 GB)
-- `notebooks/colab_nvfp4_turbo_looped_gigachat4.ipynb` — NVFP4 + `torch._grouped_mm` Turbo-Pipeline (auch für 24 GB GPUs wie RTX 5090M / 4090 / L4)
+- `notebooks/colab_rtx6000_looped_gigachat4.ipynb` — BF16 / FP8 Pipeline für Colab G4 (RTX PRO 6000, 96 GB), inkl. Stage 2 Frontier-RLVR + LoopSpec-Rollouts, Zelle 7B Post-Hoc `HaltingHead` & Adaptive-Halting-Eval
+- `notebooks/colab_nvfp4_turbo_looped_gigachat4.ipynb` — NVFP4 + `torch._grouped_mm` Turbo-Pipeline (auch für 24 GB GPUs wie RTX 5090M / 4090 / L4), inkl. Priorität 5 & GitHub-Auto-Pull

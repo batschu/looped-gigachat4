@@ -350,6 +350,8 @@ def main() -> None:
     ap.add_argument("--frontier-max-pass", type=float, default=1.0, help="Skip trivial problems with T=1 pass_rate above this ceiling (e.g. 0.75)")
     ap.add_argument("--cot-compression-weight", type=float, default=0.0, help="Reward bonus for solving with shorter <think> than T=1 (e.g. 0.15)")
     ap.add_argument("--cot-min-chars", type=int, default=200, help="Minimum healthy <think> chars to qualify for compression bonus")
+    ap.add_argument("--loopspec-rollouts", action="store_true", help="Accelerate T>=2 RLVR rollouts with exact Self-Speculative LoopSpec")
+    ap.add_argument("--draft-k", type=int, default=4, help="Draft block length K when --loopspec-rollouts is enabled")
     ap.add_argument("--out", default="runs/stage2_rlvr")
     ap.add_argument("--backup-dir", default=None)
     ap.add_argument("--ckpt-every", type=int, default=50)
@@ -371,6 +373,13 @@ def main() -> None:
     from transformers import AutoTokenizer
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    meta_path = Path(args.stage1_ckpt).with_suffix(".json")
+    if meta_path.exists():
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        cfg = GigaChat4LoopConfig.from_dict(meta["loop_config"])
+    else:
+        cfg = GigaChat4LoopConfig()
+
     tok = AutoTokenizer.from_pretrained(args.model, trust_remote_code=True)
     base = load_gigachat4_base(
         args.model,
@@ -379,13 +388,9 @@ def main() -> None:
         device=device,
         load_in_4bit=args.load_in_4bit,
         compile_gated_norm=args.compile_gated_norm,
+        core_start=cfg.core_start,
+        core_end=cfg.core_end,
     )
-    meta_path = Path(args.stage1_ckpt).with_suffix(".json")
-    if meta_path.exists():
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        cfg = GigaChat4LoopConfig.from_dict(meta["loop_config"])
-    else:
-        cfg = GigaChat4LoopConfig()
     model = LoopedGigaChat4(base, cfg)
     model.load_adapters(args.stage1_ckpt, strict=False)
     print(f"[rlvr] Loaded Stage 1B adapter from {args.stage1_ckpt}", flush=True)
@@ -434,6 +439,7 @@ def main() -> None:
             f_k = max(1, int(args.frontier_k))
             t1_passes = 0
             t1_think_list: List[int] = []
+            aborted_outside_frontier = False
             for k_i in range(f_k):
                 t1_temp = 0.0 if f_k == 1 else args.temperature
                 out_t1, _ = model.generate_tokens(inp, max_new_tokens=args.max_new_tokens, num_passes=1, temperature=t1_temp, top_p=0.95)
@@ -444,11 +450,19 @@ def main() -> None:
                 t1_passes += int(ok_k)
                 if tc_k > 0:
                     t1_think_list.append(tc_k)
+                # Zero-bias early exit only when guaranteed outside [frontier_min_pass, frontier_max_pass]
+                rem_k = f_k - (k_i + 1)
+                if rem_k > 0:
+                    if (float(t1_passes) / float(f_k)) > args.frontier_max_pass + 1e-9 or (
+                        float(t1_passes + rem_k) / float(f_k)
+                    ) < args.frontier_min_pass - 1e-9:
+                        aborted_outside_frontier = True
+                        break
             t1_pass_rate = float(t1_passes) / float(f_k)
             t1_ok = t1_passes > 0
             t1_mean_think = int(sum(t1_think_list) / len(t1_think_list)) if t1_think_list else 0
 
-            if not is_in_loop_leverage_frontier(
+            if aborted_outside_frontier or not is_in_loop_leverage_frontier(
                 t1_pass_rate, min_pass=args.frontier_min_pass, max_pass=args.frontier_max_pass
             ):
                 print(
@@ -460,11 +474,26 @@ def main() -> None:
 
             # G on-policy rollouts split across T=2 and T=3
             group_items: List[Dict[str, Any]] = []
+            ls_drafted = 0
+            ls_accepted = 0
             for g_i in range(args.group_size):
                 T = 2 if (g_i % 2 == 0) else 3
-                out_ids, finish = model.generate_tokens(
-                    inp, max_new_tokens=args.max_new_tokens, num_passes=T, temperature=args.temperature, top_p=0.95
-                )
+                if args.loopspec_rollouts:
+                    out_ids, finish, ls_st = model.generate_tokens_loopspec(
+                        inp,
+                        max_new_tokens=args.max_new_tokens,
+                        num_passes=T,
+                        draft_passes=1,
+                        draft_k=args.draft_k,
+                        temperature=args.temperature,
+                        top_p=0.95,
+                    )
+                    ls_drafted += int(ls_st.get("drafted", 0))
+                    ls_accepted += int(ls_st.get("accepted", 0))
+                else:
+                    out_ids, finish = model.generate_tokens(
+                        inp, max_new_tokens=args.max_new_tokens, num_passes=T, temperature=args.temperature, top_p=0.95
+                    )
                 gen_ids = out_ids[0, inp.shape[1] :].tolist()
                 gen_txt = tok.decode(gen_ids, skip_special_tokens=False)
                 passed, reason, think_chars = grade_python_completion(
@@ -496,9 +525,10 @@ def main() -> None:
             # Keep only groups with non-zero reward variance (skip degenerate all-0 / all-1 groups)
             if any(abs(g["advantage"]) > 1e-4 for g in group_items):
                 all_rows.extend(group_items)
+            ls_msg = f" | ls_acc={100.0 * ls_accepted / max(1, ls_drafted):.1f}%" if args.loopspec_rollouts else ""
             print(
-                f"[rollout {idx+1}/{len(problems)}] T1={'PASS' if t1_ok else 'FAIL'} | "
-                f"group_pass={sum(g['passed'] for g in group_items)}/{len(group_items)} | kept_total={len(all_rows)}",
+                f"[rollout {idx+1}/{len(problems)}] T1={t1_passes}/{f_k} ({'PASS' if t1_ok else 'FAIL'}) | "
+                f"group_pass={sum(g['passed'] for g in group_items)}/{len(group_items)}{ls_msg} | kept_total={len(all_rows)}",
                 flush=True,
             )
 
