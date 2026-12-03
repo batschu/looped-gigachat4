@@ -34,56 +34,70 @@ Entwickelt auf Basis der exakten Invarianten aus [`jasontitus/loopedqwen`](https
      - **Manifold-Constrained Multi-Stream Mixing (`ManifoldHyperMixer` / `mHC`, `--mhc-streams 2`):** Sinkhorn-Knopp-Projektion aufs Birkhoff-Polytop (doppelt-stochastisch, Spektralnorm $\le 1$) für nicht-explodierende Extrapolation auf tiefe `T`.
      - **Disentangled / Relay Pass-LoRA (`--pass-lora-rank 4`):** Orthogonale pass-spezifische LoRA-Unterräume pro Pass.
   5. **Post-Hoc Router-Entropy Halting & Frontier RLVR (Priorität 5):**
-     - **Entkoppelter `HaltingHead` + `scripts/train_halting.py`:** Wird strikt post-hoc bei eingefrorenem Basismodell *und* eingefrorenem Looped-Adapter trainiert (kein Readout-Entanglement!) — nutzt Hidden-Velocity + MoE-Router-Entropie + Expert-Jaccard-Stabilität **ohne `128k`-`lm_head`-Aufruf**.
+     - **Entkoppelter `HaltingHead` + `scripts/train_halting.py`:** Wird strikt post-hoc bei eingefrorenem Basismodell *und* eingefrorenem Looped-Adapter trainiert (kein Readout-Entanglement!, streng kalibrierte ungewichtete BCE) — nutzt Hidden-Velocity + MoE-Router-Entropie + Expert-Jaccard-Stabilität **ohne `128k`-`lm_head`-Aufruf**.
      - **Lazy-Batch Catch-Up Adaptive Decode (`generate_tokens_adaptive`):** Einfache Tokens laufen nur auf `T=1`; erst bei einem schweren Denk-Token holt der `T_max`-Cache alle übersprungenen Tokens in **einem parallelen Batch** nach (100 % exakte GDN- & DSA-MLA-Caches, unterstützt gelernten `HaltingHead` oder trainingsfreies Router-Entropy-Early-Exit!).
-     - **Loop-Leverage-Frontier-Mining & CoT-Compression-Reward (`scripts/train_stage2_rlvr.py`):** Filtert triviale `100 %`-`T=1`-Aufgaben heraus (`--frontier-k 4 --frontier-max-pass 0.75`) und belohnt korrekte `T>=2`-Lösungen mit kürzerem `<think>` (`--cot-compression-weight 0.15`).
+     - **Loop-Leverage-Frontier-Mining & CoT-Compression-Reward (`scripts/train_stage2_rlvr.py`):** Filtert triviale `100 %`-`T=1`-Aufgaben heraus (`--frontier-k 2 --frontier-max-pass 0.50`), nutzt Zero-Padding Batched Decode (`generate_tokens_batch`, ~3,5× schneller bei `G=4`), erkennt GigaChat4s echten Turn-Terminator (`128001 = <|message_sep|>`) und belohnt korrekte `T>=2`-Lösungen mit kürzerem `<think>` (`--cot-compression-weight 0.15`).
+  6. **v3 Leak-Free Dataset Curriculum + Hardware-Speedups:**
+     - **`scripts/build_dataset_v3.py`:** Garantiert **0 SFT↔RLVR-Leakage**, echtes `75 %`-Langkontext-Curriculum (`>= 1536` Tokens) für Stage 1B, echte SWE-smith Patch-Turns, CoT-Bloat-Filter, 2 neue direkte Latent-State-Familien (`latent_stack_vm`, `latent_mod_chain`), Difficulty-Tagging & Pre-Tokenisierung.
+     - **Deterministisches MoE-Combine (0 `atomicAdd`-Drift → `Step-0 max |dlogit| = 0.00e+00`)**, **24× Sparse Active-Expert NVFP4 Decode**, **Bit-exakter DSA-Indexer-Fast-Path** (`kv_len <= 2048`) und **Single-Output Inline-Checkpoint Router-Div** (~8,5 GB weniger Peak-VRAM bei `T=4`, sodass das volle 43,85M-v2-Training locker auf 24 GB VRAM läuft!).
 
 ---
 
-## Schnellstart (Training & Eval)
+## Schnellstart (1-Klick Full-Pipeline & Einzelbefehle)
 
 ```bash
-# 1. Alle Invarianten-Gates lokal testen (CPU, ~10 Sek.)
+# 1. Alle 17 Invarianten-Gates lokal testen (CPU, ~20 Sek.)
 pytest -v tests/test_loop_invariants.py
 
-# 2. v2 Mini-Smoke (Training + LoopSpec Eval)
+# 2. Vollautomatische 6-Stage v2 + v3 Pipeline (auto-resumend: Dataset v3 -> 1A -> 1B -> RLVR -> Halting -> Eval/Export)
+#    (für 96 GB BF16: --model ai-sage/GigaChat4-37B-A4B-bf16, für 24 GB NVFP4: --stage1b-seq-len 3072 --rlvr-max-train-seq-len 2560)
+USE_HUB_KERNELS=NO PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+python -u scripts/run_v2_pipeline.py \
+  --model primitive-ai/GigaChat4-37B-A4B-NVFP4 \
+  --dtype bfloat16 \
+  --data-dir data/stage1_v3 \
+  --runs-dir runs_v2 \
+  --export-dir export_v2
+
+# 3. v2 Mini-Smoke (Training + LoopSpec Eval auf CPU)
 python scripts/train_stage1.py --mini-smoke --v2 --steps 4 --grad-accum 2 --out runs/smoke_v2 --no-auto-resume
 python scripts/eval_looped.py --mini-smoke --loopspec --loop-cd-adaptive --adapter runs/smoke_v2/ckpt_4.safetensors --out runs/smoke_v2/eval.json
 
-# 3. Stage 1A v2 auf GigaChat4 (96 GB BF16 oder 24 GB NVFP4)
+# 4. Einzelne Stage 1A v2 auf GigaChat4 (96 GB BF16 oder 24 GB NVFP4)
 python scripts/train_stage1.py \
   --model primitive-ai/GigaChat4-37B-A4B-NVFP4 \
   --preset stage1a --v2 --compile-gated-norm \
-  --code-data data/stage1_v2/sft_train_2k.jsonl \
-  --out runs/v2_stage1a_2k
+  --code-data data/stage1_v3/sft_train_2k.jsonl \
+  --out runs_v2/stage1a_2k
 
-# 4. Paired Eval mit LoopSpec (T=1 Draft -> T=3 Parallel Verify) + Adaptive LoopCD
+# 5. Paired Eval mit LoopSpec (T=1 Draft -> T=3 Parallel Verify) + Adaptive LoopCD
 python scripts/eval_looped.py \
   --model primitive-ai/GigaChat4-37B-A4B-NVFP4 \
-  --adapter runs/v2_stage1a_2k/ckpt_600.safetensors \
+  --adapter runs_v2/stage1a_2k/ckpt_600.safetensors \
   --passes 1,2,3 --loopspec --draft-k 4 --loop-cd-omega 0.15 --loop-cd-adaptive
 
-# 5. Post-Hoc Router-Entropy Halting Head + Frontier RLVR (Priorität 5)
+# 6. Post-Hoc Router-Entropy Halting Head + Batched Frontier RLVR (Priorität 5)
 python scripts/train_halting.py \
   --model primitive-ai/GigaChat4-37B-A4B-NVFP4 \
-  --adapter runs/v2_stage1a_2k/ckpt_600.safetensors \
-  --out runs/halting/halting_head.safetensors
+  --adapter runs_v2/stage2_rlvr/ckpt_final.safetensors \
+  --data data/stage1_v3/sft_train_2k.jsonl \
+  --out runs_v2/halting/halting_head.safetensors
 
 python scripts/eval_looped.py \
   --model primitive-ai/GigaChat4-37B-A4B-NVFP4 \
-  --adapter runs/v2_stage1a_2k/ckpt_600.safetensors \
-  --passes 1,3 --adaptive-halt --halting-head runs/halting/halting_head.safetensors --halt-threshold 0.70
+  --adapter runs_v2/stage2_rlvr/ckpt_final.safetensors \
+  --passes 1,3 --adaptive-halt --halting-head runs_v2/halting/halting_head.safetensors --halt-threshold 0.70
 
 python scripts/train_stage2_rlvr.py \
   --model primitive-ai/GigaChat4-37B-A4B-NVFP4 \
   --compile-gated-norm \
-  --stage1-ckpt runs/v2_stage1a_2k/ckpt_600.safetensors \
-  --rlvr-pool data/stage1_v2/rlvr_pool.jsonl \
+  --stage1-ckpt runs_v2/stage1b_4k/ckpt_600.safetensors \
+  --rlvr-pool data/stage1_v3/rlvr_pool.jsonl \
   --frontier-k 2 --frontier-max-pass 0.50 \
-  --cot-compression-weight 0.15 --loopspec-rollouts --draft-k 4
+  --cot-compression-weight 0.15 --batched-rollouts --log-every-tokens 128
 ```
 
 ## Colab-Notebooks
 
-- `notebooks/colab_rtx6000_looped_gigachat4.ipynb` — BF16 / FP8 Pipeline für Colab G4 (RTX PRO 6000, 96 GB), inkl. Stage 2 Frontier-RLVR + LoopSpec-Rollouts, Zelle 7B Post-Hoc `HaltingHead` & Adaptive-Halting-Eval
-- `notebooks/colab_nvfp4_turbo_looped_gigachat4.ipynb` — NVFP4 + `torch._grouped_mm` Turbo-Pipeline (auch für 24 GB GPUs wie RTX 5090M / 4090 / L4), inkl. Priorität 5 & GitHub-Auto-Pull
+- `notebooks/colab_rtx6000_looped_gigachat4.ipynb` — BF16 / FP8 Pipeline für Colab G4 (RTX PRO 6000, 96 GB); **Zelle 7** ist ein eigenständiger 1-Klick-Launcher für die volle 6-Stage `v2 + stage1_v3` Pipeline (`scripts/run_v2_pipeline.py`).
+- `notebooks/colab_nvfp4_turbo_looped_gigachat4.ipynb` — NVFP4 + `torch._grouped_mm` Turbo-Pipeline (auch für 24 GB GPUs wie RTX 5090M / 4090 / L4); **Zelle 7** startet ebenfalls per 1-Klick die volle 6-Stage `v2 + stage1_v3` NVFP4-Pipeline mit automatischer VRAM-Erkennung.
