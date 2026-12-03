@@ -1071,6 +1071,7 @@ class CoreStep(nn.Module):
             prev_grad = r._capture_probs_grad
             r._capture_stats = True
             r._capture_probs_grad = True
+            r_probs: Optional[torch.Tensor] = None
             try:
                 out = self.base_layer(
                     mixed,
@@ -1085,6 +1086,8 @@ class CoreStep(nn.Module):
             finally:
                 r._capture_stats = prev_cap
                 r._capture_probs_grad = prev_grad
+                # Never leave a live autograd router-prob tensor pinned on the router module!
+                r._last_router_probs = r_probs.detach() if (prev_cap and r_probs is not None) else None
             y = out[0] if isinstance(out, tuple) else out
             return y, r_probs
 

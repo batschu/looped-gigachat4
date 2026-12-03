@@ -1203,6 +1203,25 @@ def _enable_fast_moe_on_module(moe_mod: nn.Module) -> None:
     moe_mod._looped_fast_moe = True
 
 
+class _AttachLossToTensorFn(torch.autograd.Function):
+    """Attach an auxiliary scalar loss onto ``x``'s backward schedule without breaking grad checkpointing.
+
+    Forward returns ``x`` bit-for-bit unchanged. Backward passes ``grad_out`` straight through to ``x``
+    and emits ``1.0`` into ``aux_loss`` ONLY when sequential backward reaches this layer's checkpoint
+    frame, preventing PyTorch ``use_reentrant=False`` checkpointing from unpacking all ``(T-1)*L_core``
+    core layers simultaneously (saves ~8.5 GiB peak VRAM at ``T=4, seq=2048``).
+    """
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, aux_loss: torch.Tensor) -> torch.Tensor:
+        ctx.aux_dtype = aux_loss.dtype
+        return x.view_as(x)
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        return grad_out, torch.ones((), device=grad_out.device, dtype=ctx.aux_dtype)
+
+
 class LoopedGigaChat4(nn.Module):
     """Recurrent-depth adapter wrapper around a frozen ``GigaChat4ForCausalLM``."""
 
@@ -1882,6 +1901,10 @@ class LoopedGigaChat4(nn.Module):
         apply_bridge: bool = True,
         use_checkpoint: bool = False,
         return_router_probs: bool = False,
+        inline_rdiv_p0: Optional[Sequence[Optional[torch.Tensor]]] = None,
+        inline_rdiv_scale: float = 0.0,
+        inline_rdiv_target_cos: float = 0.85,
+        inline_rdiv_accum: Optional[List[float]] = None,
     ) -> Tuple[torch.Tensor, Dict[int, torch.Tensor], Optional[torch.Tensor], List[Optional[torch.Tensor]]]:
         """Execute recurrent core pass ``pass_num`` (1-indexed: ``1 <= pass_num < T``)."""
         p_idx = pass_num - 1
@@ -1920,12 +1943,59 @@ class LoopedGigaChat4(nn.Module):
         cap_set = set(capture_layers) if capture_layers else set()
         captured: Dict[int, torch.Tensor] = {}
         pass_router_probs: List[Optional[torch.Tensor]] = []
+        rdiv_floor = float(inline_rdiv_target_cos)
+        rdiv_scale = float(inline_rdiv_scale)
+        router_cursor = 0
 
         for i, core_step in enumerate(self.core_steps):
             lid = self.cfg.core_start + i
-            want_rp = bool(return_router_probs and core_step.router is not None)
+            has_router = core_step.router is not None
+            p0_ref: Optional[torch.Tensor] = None
+            if has_router:
+                if inline_rdiv_p0 is not None and router_cursor < len(inline_rdiv_p0):
+                    p0_ref = inline_rdiv_p0[router_cursor]
+                router_cursor += 1
+
+            want_inline_rdiv = bool(rdiv_scale > 0.0 and has_router and p0_ref is not None)
+            want_rp = bool((not want_inline_rdiv) and return_router_probs and has_router)
+
             if use_checkpoint and past_key_values is None:
-                if want_rp:
+                if want_inline_rdiv:
+                    logged_once = [False]
+
+                    def _step_fn_inline_rdiv(
+                        x_in,
+                        m_in,
+                        _cs=core_step,
+                        _p0=p0_ref,
+                        _logged=logged_once,
+                    ):
+                        y_out, r_p = _cs(
+                            x_in,
+                            m_in,
+                            p_idx,
+                            rem_idx,
+                            max_slot,
+                            causal_mask,
+                            padding_mask,
+                            position_ids,
+                            None,
+                            cache_position,
+                            pos_emb,
+                            return_router_probs=True,
+                        )
+                        if r_p is not None and _p0 is not None:
+                            cos = F.cosine_similarity(r_p.float(), _p0.detach().float(), dim=-1)
+                            term = torch.mean(F.relu(cos - rdiv_floor))
+                            if inline_rdiv_accum is not None and not _logged[0]:
+                                _logged[0] = True
+                                inline_rdiv_accum.append(float(term.detach().item()))
+                            if term.requires_grad:
+                                y_out = _AttachLossToTensorFn.apply(y_out, term * rdiv_scale)
+                        return y_out
+
+                    x = grad_ckpt(_step_fn_inline_rdiv, x, s_prev, use_reentrant=False)
+                elif want_rp:
                     def _step_fn_rp(x_in, m_in, _cs=core_step):
                         return _cs(
                             x_in,
@@ -1972,9 +2042,18 @@ class LoopedGigaChat4(nn.Module):
                     past_key_values,
                     cache_position,
                     pos_emb,
-                    return_router_probs=want_rp,
+                    return_router_probs=(want_inline_rdiv or want_rp),
                 )
-                if want_rp:
+                if want_inline_rdiv:
+                    x, r_p = res
+                    if r_p is not None and p0_ref is not None:
+                        cos = F.cosine_similarity(r_p.float(), p0_ref.detach().float(), dim=-1)
+                        term = torch.mean(F.relu(cos - rdiv_floor))
+                        if inline_rdiv_accum is not None:
+                            inline_rdiv_accum.append(float(term.detach().item()))
+                        if term.requires_grad:
+                            x = _AttachLossToTensorFn.apply(x, term * rdiv_scale)
+                elif want_rp:
                     x, r_p = res
                     pass_router_probs.append(r_p)
                 else:
@@ -2012,6 +2091,8 @@ class LoopedGigaChat4(nn.Module):
         capture_router_stats: bool = False,
         keep_router_probs_grad: bool = False,
         truncate_bptt_passes: Optional[int] = None,
+        inline_router_div_weight: float = 0.0,
+        inline_router_div_target_cos: float = 0.85,
     ):
         """Run passes ``p = 1..T-1`` + Coda starting from ``(anchor, s0)``."""
         # Release any prior step's router telemetry tensors immediately so autograd graphs are never held across steps!
@@ -2021,9 +2102,24 @@ class LoopedGigaChat4(nn.Module):
         cap_list = list(capture_layers) if capture_layers else None
         trunc_k = self.cfg.truncate_bptt_passes if truncate_bptt_passes is None else int(truncate_bptt_passes)
 
-        want_rstats = bool(capture_router_stats or keep_router_probs_grad)
+        p0_r_in = aux_ctx.get("pass0_router")
+        p0_probs_in: List[Optional[torch.Tensor]] = p0_r_in["probs"] if p0_r_in else []
+        n_active_extra_passes = sum(
+            1 for p in range(1, T) if not (self.training and trunc_k > 0 and p < (T - trunc_k))
+        )
+        n_valid_rdiv_routers = sum(
+            1 for idx, p0 in enumerate(p0_probs_in) if idx < len(self._core_routers) and p0 is not None
+        )
+        n_rdiv_terms = n_active_extra_passes * n_valid_rdiv_routers
+        use_inline_rdiv = bool(
+            float(inline_router_div_weight) > 0.0 and n_rdiv_terms > 0 and self.training
+        )
+        inline_rdiv_scale = (float(inline_router_div_weight) / float(n_rdiv_terms)) if use_inline_rdiv else 0.0
+        inline_rdiv_vals: List[float] = []
+
+        want_rstats = bool(capture_router_stats or keep_router_probs_grad or use_inline_rdiv)
         if want_rstats and self._core_routers:
-            self._set_router_capture(True, keep_probs_grad=keep_router_probs_grad)
+            self._set_router_capture(True, keep_probs_grad=(keep_router_probs_grad and not use_inline_rdiv))
 
         core_outs: List[torch.Tensor] = [s0]
         history: List[torch.Tensor] = [anchor, s0]
@@ -2073,7 +2169,11 @@ class LoopedGigaChat4(nn.Module):
                         capture_layers=cap_list if is_last else None,
                         apply_bridge=True,
                         use_checkpoint=use_ckpt,
-                        return_router_probs=keep_router_probs_grad,
+                        return_router_probs=(keep_router_probs_grad and not use_inline_rdiv),
+                        inline_rdiv_p0=p0_probs_in if use_inline_rdiv else None,
+                        inline_rdiv_scale=inline_rdiv_scale,
+                        inline_rdiv_target_cos=inline_router_div_target_cos,
+                        inline_rdiv_accum=inline_rdiv_vals if use_inline_rdiv else None,
                     )
                 core_outs.append(cur)
                 history.append(cur)
@@ -2083,7 +2183,8 @@ class LoopedGigaChat4(nn.Module):
                     p_topks, p_snap_probs, p_ents = self._snapshot_core_router_telemetry()
                     extra_router_topks.append(p_topks)
                     extra_router_ents.append(p_ents)
-                    extra_router_probs.append(p_rprobs if (keep_router_probs_grad and p_rprobs) else p_snap_probs)
+                    if not use_inline_rdiv:
+                        extra_router_probs.append(p_rprobs if (keep_router_probs_grad and p_rprobs) else p_snap_probs)
         finally:
             if want_rstats and self._core_routers:
                 self._set_router_capture(False)
@@ -2122,8 +2223,9 @@ class LoopedGigaChat4(nn.Module):
                     last_tok_ent = torch.stack(valid0, dim=0).mean(dim=0)
 
             self.last_router_telemetry = {
-                "pass0_probs": p0_probs,
+                "pass0_probs": [] if use_inline_rdiv else p0_probs,
                 "extra_pass_probs": extra_router_probs,
+                "inline_router_div": (sum(inline_rdiv_vals) / len(inline_rdiv_vals)) if inline_rdiv_vals else 0.0,
                 "mean_jaccard": (sum(jacc_vals) / len(jacc_vals)) if jacc_vals else None,
                 "per_pass_entropy": per_pass_ent,
                 "last_pass_token_entropy": last_tok_ent,

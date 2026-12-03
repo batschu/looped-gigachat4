@@ -583,7 +583,9 @@ def main() -> None:
                         if was_tr:
                             model.train()
 
-                # 3. Forward passes p = 1..T-1 + Coda inside autograd with grad checkpointing
+                # 3. Forward passes p = 1..T-1 + Coda inside autograd with grad checkpointing.
+                # Attach router diversity loss inline inside each single-output checkpoint frame
+                # so sequential backward never unpacks all (T-1)*L_core frames simultaneously!
                 single_final = active_passes == [T - 1]
                 fwd_out = model.forward_from_stem(
                     anchor,
@@ -597,7 +599,9 @@ def main() -> None:
                     capture_layers=valid_taps if need_taps else None,
                     stem_captured=stem_cap if need_taps else None,
                     capture_router_stats=want_router_telemetry,
-                    keep_router_probs_grad=(args.lam_router_div > 0.0),
+                    keep_router_probs_grad=False,
+                    inline_router_div_weight=(inv_micro * args.lam_router_div) if args.lam_router_div > 0.0 else 0.0,
+                    inline_router_div_target_cos=args.router_div_cos,
                 )
                 if need_taps:
                     head_raw, cur_taps = fwd_out
@@ -685,12 +689,8 @@ def main() -> None:
 
                 if want_router_telemetry and model.last_router_telemetry:
                     rt = model.last_router_telemetry
-                    if args.lam_router_div > 0.0 and rt.get("pass0_probs") and rt.get("extra_pass_probs"):
-                        rdiv_l = router_pass_diversity_loss(
-                            rt["pass0_probs"], rt["extra_pass_probs"], target_cos=args.router_div_cos
-                        )
-                        total_loss = total_loss + args.lam_router_div * rdiv_l
-                        rdiv_val = float(rdiv_l.detach().item())
+                    if args.lam_router_div > 0.0:
+                        rdiv_val = float(rt.get("inline_router_div", 0.0))
                     if rt.get("mean_jaccard") is not None:
                         step_rjaccs.append(float(rt["mean_jaccard"]))
                     if rt.get("per_pass_entropy"):
@@ -700,7 +700,7 @@ def main() -> None:
 
                 (total_loss * inv_micro).backward()
 
-                step_losses.append(float(total_loss.detach().item()))
+                step_losses.append(float(total_loss.detach().item()) + args.lam_router_div * rdiv_val)
                 step_ces.append(ce_val)
                 step_kls.append(kl_val)
                 step_taps.append(tap_val)
