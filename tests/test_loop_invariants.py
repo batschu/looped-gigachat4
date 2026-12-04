@@ -1461,12 +1461,16 @@ def test_gate_f15_inline_ckpt_rdiv_eval_paired_stats_and_code_extract(tmp_path: 
     )
     assert "def solve(x):" in extract_python_code(multi)
 
-    # 4. eval_looped pool loader & paired +wins/-losses statistics
+    # 4. eval_looped pool loader (both v3 'test_code' and legacy 'tests' keys) & paired +wins/-losses statistics
     pool_p = tmp_path / "rlvr_pool.jsonl"
-    pool_rows = [{"prompt": f"p{i}", "tests": f"assert True # {i}", "harness": "kodcode"} for i in range(10)]
+    pool_rows = [
+        {"prompt": f"p{i}", ("test_code" if i % 2 == 0 else "tests"): f"assert True # {i}", "harness": "kodcode"}
+        for i in range(10)
+    ]
     pool_p.write_text("\n".join(json.dumps(r) for r in pool_rows) + "\n", encoding="utf-8")
     loaded = _load_eval_items(eval_pool=str(pool_p), pool_offset=4, n_items=3, seed=1)
     assert [x["prompt"] for x in loaded] == ["p4", "p5", "p6"]
+    assert all(x["tests"].startswith("assert True #") for x in loaded)
 
     base_r = [{"passed": False, "tokens": 100}, {"passed": True, "tokens": 200}, {"passed": False, "tokens": 100}]
     cur_r = [{"passed": True, "tokens": 80}, {"passed": True, "tokens": 160}, {"passed": False, "tokens": 120}]

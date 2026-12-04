@@ -54,8 +54,11 @@ def _load_eval_items(
                         obj = json.loads(line)
                     except Exception:
                         continue
-                    if obj.get("prompt") and obj.get("tests"):
-                        rows.append(obj)
+                    test_code = obj.get("test_code") or obj.get("tests") or ""
+                    if obj.get("prompt") and test_code:
+                        row = dict(obj)
+                        row["tests"] = str(test_code)
+                        rows.append(row)
             start = max(0, int(pool_offset))
             if start >= len(rows):
                 start = 0
@@ -67,6 +70,10 @@ def _load_eval_items(
                     flush=True,
                 )
                 return selected
+            print(
+                f"[eval][warn] --eval-pool {pool_p} had 0 valid prompt+test rows; falling back to synthetic split.",
+                flush=True,
+            )
         else:
             print(f"[eval][warn] --eval-pool not found ({pool_p}); falling back to synthetic split.", flush=True)
     return build_verified_coding_split(n=n_items, seed=seed)
@@ -401,7 +408,7 @@ def main() -> None:
             text = tok.decode(gen_ids, skip_special_tokens=False)
             ok, reason, think_c = grade_python_completion(
                 text,
-                prob["tests"],
+                str(prob.get("tests") or prob.get("test_code") or ""),
                 require_think=args.reasoning,
                 harness=str(prob.get("harness", "bugfix")),
                 prefix_code=str(prob.get("prefix_code", "")),
