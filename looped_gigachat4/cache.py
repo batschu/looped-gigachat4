@@ -15,26 +15,39 @@ memory without modifying or duplicating a single frozen base decoder layer.
 from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Tuple
+import weakref
 
 import torch
 
 
 class _PassSlotProxy:
-    """List-like view routing ``proxy[layer_idx]`` to the active pass's physical slot."""
+    """List-like view routing ``proxy[layer_idx]`` to the active pass's physical slot.
+
+    Uses a ``weakref.ref`` to its owning ``LoopedGigaChat4DynamicCache`` so Python's reference
+    counter frees GPU KV/GDN cache tensors immediately when ``cache`` leaves scope (no cyclic
+    GC leak across consecutive rollout/eval generations!).
+    """
 
     def __init__(self, owner: "LoopedGigaChat4DynamicCache", backing: List[Optional[torch.Tensor]]) -> None:
-        self._owner = owner
+        self._owner_ref = weakref.ref(owner)
         self._backing = backing
 
     def __len__(self) -> int:
-        return self._owner.num_layers
+        owner = self._owner_ref()
+        return owner.num_layers if owner is not None else 0
 
     def __getitem__(self, layer_idx: int) -> Optional[torch.Tensor]:
-        slot = self._owner.slot_for(layer_idx)
+        owner = self._owner_ref()
+        if owner is None:
+            raise ReferenceError("LoopedGigaChat4DynamicCache has already been freed")
+        slot = owner.slot_for(layer_idx)
         return self._backing[slot]
 
     def __setitem__(self, layer_idx: int, value: Optional[torch.Tensor]) -> None:
-        slot = self._owner.slot_for(layer_idx)
+        owner = self._owner_ref()
+        if owner is None:
+            raise ReferenceError("LoopedGigaChat4DynamicCache has already been freed")
+        slot = owner.slot_for(layer_idx)
         self._backing[slot] = value
 
 
