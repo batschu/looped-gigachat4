@@ -692,18 +692,34 @@ def _enable_nvfp4_moe_on_module(
                         dn_g = dn_g.to(device=dev, non_blocking=True)
                 # Use compiled Triton dequant & free w_gu before unpacking w_dn to halve transient VRAM
                 w_gu = _dequant_nvfp4_3d(gu_p, gu_s, gu_g, lut)
-                if n_tokens == 1:
-                    x_b = hidden_states.unsqueeze(0).expand(n_act, 1, -1)
-                    gu = torch.bmm(x_b, w_gu.transpose(1, 2)).squeeze(1)
+                if n_tokens <= 4:
+                    # For small decode batches (B <= 4), dense [n_act, B, H] @ [n_act, H, I] BF16 bmm
+                    # avoids grouped_mm's tiny 1-token-group launch/sync bubbles (+15-22% eff tok/s).
+                    if n_tokens == 1:
+                        x_b = hidden_states.unsqueeze(0).expand(n_act, 1, -1)
+                        gu = torch.bmm(x_b, w_gu.transpose(1, 2)).squeeze(1)
+                        del w_gu
+                        act = _swiglu_limit_fwd(gu, self_moe._nvfp4_swiglu_limit)
+                        w_dn = _dequant_nvfp4_3d(dn_p, dn_s, dn_g, lut)
+                        out = torch.bmm(act.unsqueeze(1), w_dn.transpose(1, 2)).squeeze(1)
+                        del w_dn
+                        final = (
+                            out.index_select(0, inv_e).to(dtype=topk_weights.dtype) * topk_weights[0].unsqueeze(-1)
+                        ).sum(dim=0, keepdim=True)
+                        return final.to(dtype=hidden_states.dtype)
+                    top_k = int(topk_indices.shape[1])
+                    x_b = hidden_states.unsqueeze(0).expand(n_act, n_tokens, -1)
+                    gu = torch.bmm(x_b, w_gu.transpose(1, 2))  # [n_act, N, I]
                     del w_gu
                     act = _swiglu_limit_fwd(gu, self_moe._nvfp4_swiglu_limit)
                     w_dn = _dequant_nvfp4_3d(dn_p, dn_s, dn_g, lut)
-                    out = torch.bmm(act.unsqueeze(1), w_dn.transpose(1, 2)).squeeze(1)
+                    out = torch.bmm(act, w_dn.transpose(1, 2))  # [n_act, N, H]
                     del w_dn
-                    final = (
-                        out.index_select(0, inv_e).to(dtype=topk_weights.dtype) * topk_weights[0].unsqueeze(-1)
-                    ).sum(dim=0, keepdim=True)
-                    return final.to(dtype=hidden_states.dtype)
+                    inv = inv_e.view(n_tokens, top_k)
+                    tok_b = torch.arange(n_tokens, device=dev).unsqueeze(1).expand(n_tokens, top_k)
+                    picked = out[inv, tok_b]  # [N, K, H]
+                    combined = (picked.to(dtype=topk_weights.dtype) * topk_weights.unsqueeze(-1)).sum(dim=1)
+                    return combined.to(dtype=hidden_states.dtype)
                 x_sorted, inv_order, offs = _dispatch_grouped_tokens_det(
                     hidden_states, inv_e.view_as(topk_indices), n_act
                 )
@@ -716,6 +732,42 @@ def _enable_nvfp4_moe_on_module(
                 return _combine_grouped_tokens_det(out_sorted, inv_order, topk_weights, hidden_states.dtype)
 
         x_sorted, inv_order, offs = _dispatch_grouped_tokens_det(hidden_states, topk_indices, num_e)
+        if (not hidden_states.requires_grad) and num_e > 32:
+            # 32-expert block-wise no_grad prefill unpack+GEMM: never allocates the full 192-expert
+            # 1.41 GiB BF16 weight bank at once (caps transient weight VRAM at ~240 MiB, ~1.2 GiB saved!).
+            dev = x_sorted.device
+            lut = _get_nvfp4_byte_lut(dev, x_sorted.dtype)
+            out_sorted = torch.empty_like(x_sorted)
+            offs_cpu = offs.cpu().tolist()
+            for e0 in range(0, num_e, 32):
+                e1 = min(e0 + 32, num_e)
+                tok_start = 0 if e0 == 0 else int(offs_cpu[e0 - 1])
+                tok_end = int(offs_cpu[e1 - 1])
+                if tok_end <= tok_start:
+                    continue
+                sub_offs = offs[e0:e1] - tok_start
+                w_gu = _FrozenNVFP4GroupedSwiGLUMoEFn._stage_and_dequant(
+                    self_moe._nvfp4_gu_packed[e0:e1],
+                    self_moe._nvfp4_gu_scale[e0:e1],
+                    self_moe._nvfp4_gu_inv_gscale[e0:e1],
+                    dev,
+                    lut,
+                )
+                gu = _grouped_mm_op(x_sorted[tok_start:tok_end], w_gu.transpose(1, 2), sub_offs)
+                del w_gu
+                act = _swiglu_limit_fwd(gu, self_moe._nvfp4_swiglu_limit)
+                del gu
+                w_dn = _FrozenNVFP4GroupedSwiGLUMoEFn._stage_and_dequant(
+                    self_moe._nvfp4_down_packed[e0:e1],
+                    self_moe._nvfp4_down_scale[e0:e1],
+                    self_moe._nvfp4_down_inv_gscale[e0:e1],
+                    dev,
+                    lut,
+                )
+                out_sorted[tok_start:tok_end] = _grouped_mm_op(act, w_dn.transpose(1, 2), sub_offs)
+                del w_dn, act
+            return _combine_grouped_tokens_det(out_sorted, inv_order, topk_weights, hidden_states.dtype)
+
         out_sorted = _FrozenNVFP4GroupedSwiGLUMoEFn.apply(
             x_sorted,
             self_moe._nvfp4_gu_packed,
