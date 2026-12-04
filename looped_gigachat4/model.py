@@ -371,6 +371,18 @@ def _dequant_nvfp4_3d(
     byte_lut: torch.Tensor,
 ) -> torch.Tensor:
     global _COMPILED_NVFP4_DEQUANT_FN
+    n_exp = int(packed.shape[0])
+    # Chunk large full-bank dequants (e.g. 192 experts during prefill/training) into 32-expert
+    # slices so TorchInductor never materializes 2x 1.41 GiB intermediate buffers (~2.6 GiB saved!).
+    if packed.is_cuda and n_exp > 64:
+        out_dim, half_in = int(packed.shape[1]), int(packed.shape[2])
+        out = torch.empty((n_exp, out_dim, half_in * 2), device=packed.device, dtype=byte_lut.dtype)
+        for start in range(0, n_exp, 32):
+            end = min(start + 32, n_exp)
+            out[start:end].copy_(
+                _dequant_nvfp4_3d(packed[start:end], scale[start:end], inv_gscale[start:end], byte_lut)
+            )
+        return out
     if packed.is_cuda and hasattr(torch, "compile"):
         if _COMPILED_NVFP4_DEQUANT_FN is None:
             try:
