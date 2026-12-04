@@ -1473,3 +1473,59 @@ def test_gate_f15_inline_ckpt_rdiv_eval_paired_stats_and_code_extract(tmp_path: 
     paired = _compute_paired_vs_baseline(cur_r, base_r)
     assert paired["paired_wins"] == 1 and paired["paired_losses"] == 0 and paired["paired_net_gain"] == 1
     assert paired["tok_delta_pct_vs_T1"] == -10.0
+
+
+def test_gate_f16_official_benchmark_graders_aime_gpqa_livecodebench() -> None:
+    """Gate 16: Official GigaChat4 benchmark graders (AIME25, GPQA Diamond, LiveCodeBench v6 stdin + functional)."""
+    import base64
+    import json
+    import pickle
+    import zlib
+
+    from scripts.eval_official_benchmarks import (
+        _decode_lcb_test_cases,
+        grade_aime_completion,
+        grade_gpqa_completion,
+        grade_livecodebench_completion,
+    )
+
+    # 1. AIME 2025 integer grader (nested boxed, leading zeros, message_sep terminator, wrong answer)
+    ok_a1, pred_a1, r_a1, tc_a1 = grade_aime_completion(
+        "<think>Solve 17_b | 97_b.</think>\nTherefore the sum is $\\boxed{070}$.<|message_sep|>\n\n",
+        "70",
+    )
+    assert ok_a1 and pred_a1 == "70" and r_a1 == "ok" and tc_a1 > 5
+    ok_a2, pred_a2, _, _ = grade_aime_completion("Final Answer: 42", "70")
+    assert (not ok_a2) and pred_a2 == "42"
+
+    # 2. GPQA Diamond A/B/C/D grader (boxed, natural prose, message_sep)
+    ok_g1, pred_g1, _, _ = grade_gpqa_completion("<think>Density scales as M/R^3.</think>\n\\boxed{D}<|message_sep|>", "D")
+    assert ok_g1 and pred_g1 == "D"
+    ok_g2, pred_g2, _, _ = grade_gpqa_completion("After analysis, the correct answer is (b).", "B")
+    assert ok_g2 and pred_g2 == "B"
+    ok_g3, pred_g3, _, _ = grade_gpqa_completion("Answer: A", "C")
+    assert (not ok_g3) and pred_g3 == "A"
+
+    # 3. LiveCodeBench v6 b64+zlib+pickle decoder + stdin grader + functional Solution grader
+    stdin_tcs = [{"input": "1\n", "output": "2024\n", "testtype": "stdin"}, {"input": "11\n", "output": "2025\n", "testtype": "stdin"}]
+    enc_priv = base64.b64encode(zlib.compress(pickle.dumps(json.dumps(stdin_tcs)))).decode("utf-8")
+    assert _decode_lcb_test_cases(enc_priv) == stdin_tcs
+
+    lcb_stdin_ok = "<think>Simple formula.</think>\n```python\nx = int(input())\nprint(2024 if x == 1 else 2025)\n```<|message_sep|>"
+    ok_s, r_s, _ = grade_livecodebench_completion(lcb_stdin_ok, stdin_tcs)
+    assert ok_s and r_s == "ok"
+    ok_s_bad, r_s_bad, _ = grade_livecodebench_completion("```python\nprint(0)\n```", stdin_tcs)
+    assert (not ok_s_bad) and r_s_bad.startswith("wrong_out")
+
+    func_tcs = [{"input": "[2, 7, 11, 15]\n9", "output": "[0, 1]", "testtype": "functional"}]
+    lcb_func_ok = (
+        "<think>Hash map.</think>\n```python\nclass Solution:\n"
+        "    def twoSum(self, nums: List[int], target: int) -> List[int]:\n"
+        "        seen = {}\n"
+        "        for i, v in enumerate(nums):\n"
+        "            if target - v in seen:\n"
+        "                return [seen[target - v], i]\n"
+        "            seen[v] = i\n```"
+    )
+    ok_f, r_f, _ = grade_livecodebench_completion(lcb_func_ok, func_tcs, func_name="twoSum")
+    assert ok_f and r_f == "ok"

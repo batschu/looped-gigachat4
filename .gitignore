@@ -12,6 +12,9 @@ venv/
 # Local caches, training runs, checkpoints & large bundles
 .cache/
 runs/
+runs_v2/
+export_v2/
+trained_*/
 *.safetensors
 *.pt
 *.pth
@@ -19,8 +22,9 @@ runs/
 *.parquet
 colab_bundle.zip
 
-# Large generated datasets (reproducible via scripts/build_dataset_v2.py)
+# Large generated datasets (reproducible via scripts/build_dataset_v3.py)
 data/stage1_v2/*.jsonl
+data/stage1_v3/*.jsonl
 
 # OS / IDE files
 .DS_Store
