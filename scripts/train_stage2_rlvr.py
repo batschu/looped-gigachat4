@@ -366,7 +366,7 @@ def main() -> None:
         "--vram-headroom-gb",
         type=float,
         default=None,
-        help="NVFP4 VRAM headroom GiB (default: 4.0 for --phase rollout so ~25/31 MoE layers fit in 24GB VRAM, 10.5 for update/all)",
+        help="NVFP4 VRAM headroom GiB (default: 5.5 for --phase rollout so ~22/31 MoE layers fit safely in 24GB VRAM, 10.5 for update/all)",
     )
     ap.add_argument("--resume-rollouts", action="store_true", help="Resume Phase 1 rollouts from existing rollouts.jsonl + progress sidecar")
     ap.add_argument("--start-problem-idx", type=int, default=-1, help="Explicit 0-based problem index to resume from (overrides progress sidecar)")
@@ -401,7 +401,7 @@ def main() -> None:
     eff_headroom = (
         float(args.vram_headroom_gb)
         if args.vram_headroom_gb is not None
-        else (4.0 if args.phase == "rollout" else 10.5)
+        else (5.5 if args.phase == "rollout" else 10.5)
     )
     tok = AutoTokenizer.from_pretrained(args.model, trust_remote_code=True)
     base = load_gigachat4_base(
@@ -596,6 +596,8 @@ def main() -> None:
                 continue
 
             # G on-policy rollouts (batched same-depth G-way GPU pass by default -> ~3.5x faster & cleaner RLOO!)
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
             group_items: List[Dict[str, Any]] = []
             ls_drafted = 0
             ls_accepted = 0

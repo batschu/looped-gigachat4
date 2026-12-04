@@ -188,8 +188,8 @@ def main() -> None:
     assert s1b_ckpt.exists(), f"Stage 1B v2 checkpoint missing: {s1b_ckpt}"
 
     # 4) Stage 2 Batched Frontier GSPO RLVR + CoT-Compression
-    # Split rollout (no_grad -> 4.0 GB headroom fits ~25/31 NVFP4 MoE layers in 24 GB VRAM)
-    # from GSPO update (10.5 GB backward headroom) in separate clean subprocesses.
+    # Split rollout (no_grad -> 5.5 GB headroom fits ~22/31 NVFP4 MoE layers in 24 GB VRAM with
+    # safe margin for T=3x4 prefill's 1.41 GiB transient dequant) from GSPO update (10.5 GB headroom).
     s2_ckpt = runs_dir / "stage2_rlvr" / "ckpt_final.safetensors"
     if not s2_ckpt.exists():
         rollouts_file = local_runs / "stage2_rlvr" / "rollouts.jsonl"
@@ -255,7 +255,7 @@ def main() -> None:
             s2_common += ["--backup-dir", str(runs_dir / "stage2_rlvr")]
 
         if not rollouts_done:
-            cmd_s2_roll = [*s2_common, "--phase", "rollout", "--vram-headroom-gb", "4.0", "--resume-rollouts"]
+            cmd_s2_roll = [*s2_common, "--phase", "rollout", "--vram-headroom-gb", "5.5", "--resume-rollouts"]
             _run_step("STEP 4A/6: Stage 2 Batched Frontier RLVR Rollouts (Fast VRAM Budget)", cmd_s2_roll, repo_root, env)
         else:
             print(f"[skip] Stage 2 rollouts already complete: {rollouts_file}", flush=True)

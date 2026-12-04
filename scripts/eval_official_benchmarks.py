@@ -441,7 +441,7 @@ def main() -> None:
         compile_gated_norm=args.compile_gated_norm,
         core_start=cfg.core_start,
         core_end=cfg.core_end,
-        vram_headroom_gb=4.0,
+        vram_headroom_gb=5.5,
     )
     model = LoopedGigaChat4(base, cfg)
     model.load_adapters(args.adapter, strict=False)
