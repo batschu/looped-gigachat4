@@ -196,7 +196,7 @@ def grade_livecodebench_completion(
     """Grade one LiveCodeBench solution against official stdin or functional test cases."""
     body, think_c = _strip_think_and_specials(raw_text)
     code = extract_python_code(body)
-    if not code or len(code) < 12:
+    if not code or len(code) < 4:
         return False, "empty_code", think_c
 
     selected = test_cases if max_tests <= 0 else test_cases[:max_tests]
