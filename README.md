@@ -88,25 +88,38 @@ Running real 37B-A4B hybrid MoE training & RLVR rollouts exposed several non-tri
 
 ## Benchmarks & Results
 
-> **Status:** Both full v2 + v3 training tracks are currently running end-to-end. Paired benchmark numbers on the 100% unseen held-out `stage1_v3/rlvr_pool.jsonl` (`offset=64`, KodCode + LeetCode) will be published in the tables below immediately upon completion.
+> **Status:** **Track A (Native BF16, RTX PRO 6000 96 GB)** has completed all 6 stages end-to-end (`ckpt_final.safetensors` + `halting_head.safetensors` exported). **Track B (Local 24 GB NVFP4, RTX 5090M)** has finished Stage 1A v2 (600/600) and is currently running Stage 1B v2 (`@ 3072`).
 
 ### Training Progress & Hardware Telemetry
 
-| Track | Base Precision | Hardware | Stage 1A v2 (600 @ 2k) | Stage 1B v2 (600 @ 4k/3k) | Stage 2 RLVR (200) | Step-0 Parity | Peak VRAM | Throughput |
+| Track | Base Precision | Hardware | Stage 1A v2 (600 @ 2k) | Stage 1B v2 (600 @ 4k/3k) | Stage 2 RLVR (200) + HaltingHead | Step-0 Parity | Peak VRAM | Throughput |
 | :--- | :--- | :--- | :--- | :--- | :--- | :---: | :---: | :---: |
-| **Track A (BF16)** | `ai-sage/GigaChat4-37B-A4B-bf16` | Colab G4 (RTX PRO 6000 96 GB) | **Done (600/600)** (`r_jacc: 0.976→0.77`) | *Running (4k ctx)* | *Queued* | `0.00e+00` | `86.2 GB` (2k) / `95.1 GB` (4k) | `~5.5 s/step` (2k) / `~3.8 s/step` (4k) |
-| **Track B (NVFP4)** | `primitive-ai/GigaChat4-37B-A4B-NVFP4` | Local RTX 5090M 24 GB | *Running (105+/600, `r_jacc: 0.976→0.79`)* | *Queued (3k ctx)* | *Queued* | `0.00e+00` | `21.97 GB / 24 GB` | `~28–34 s/step` (2k) |
+| **Track A (BF16)** | `ai-sage/GigaChat4-37B-A4B-bf16` | Colab G4 (RTX PRO 6000 96 GB) | **Done (600/600)** (`r_jacc: 0.976→0.76`) | **Done (600/600 @ 4k)** (`r_jacc: 0.78`) | **Done (200 + 200)** (`export_v2/`) | `0.00e+00` | `86.2 GB` (2k) / `95.8 GB` (4k) | `~5.5 s/step` (2k) / `~3.8 s/step` (4k) |
+| **Track B (NVFP4)** | `primitive-ai/GigaChat4-37B-A4B-NVFP4` | Local RTX 5090M 24 GB | **Done (600/600)** (`r_jacc: 0.976→0.70`) | *Running (3k ctx)* | *Queued* | `0.00e+00` | `22.15 GB` (2k) / `23.95 GB` (3k) | `~29 s/step` (2k) / `~17 s/step` (3k) |
 
-### Paired Held-Out Coding Benchmark (`stage1_v3/rlvr_pool.jsonl`, Unseen Offset 64)
+### Suite 1 — Paired Verified Python Bugfix Benchmark (`seed=999001`, 20 Problems, `max_new_tokens=1536`)
+
+#### Track A — Native BF16 (`ai-sage/GigaChat4-37B-A4B-bf16`, RTX PRO 6000 96 GB)
+
+| Configuration | Pass Rate (%) | Passed / Total | Paired `+Wins / -Losses` (vs `T=1`) | Mean Tokens | Token Δ vs `T=1` | Length Caps | Wall Time | Avg Effective Passes | LoopSpec Accept / `T=1` Exit |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Stock `T=1`** *(baseline)* | `55.0%` | `11 / 20` | — | `1029.7` | `0.0%` | `9` | `1242.0 s` | `1.000` | — |
+| **Looped `T=2` (`LoopSpec K=4`)** | **`95.0%`** | **`19 / 20`** | **`+8 / -0` (`+8`)** | **`318.4`** | **`-69.1%`** | **`0`** | **`900.4 s`** *(-27.5%)* | `2.000` | `61.5%` (`3.46 tok/verify`) |
+| **Looped `T=3` (`LoopSpec K=4` + Adaptive `LoopCD`)** | **`95.0%`** | **`19 / 20`** | **`+8 / -0` (`+8`)** | **`366.2`** | **`-64.4%`** | **`0`** | **`1067.3 s`** *(-14.1%)* | `3.000` | `68.1%` (`3.71 tok/verify`) |
+| **Looped `T=3` (`HaltingHead`, $\tau=0.70$)** | **`100.0%`** | **`20 / 20`** | **`+9 / -0` (`+9`)** | **`729.1`** | **`-29.2%`** | **`0`** | **`1192.6 s`** *(-3.5%)* | **`1.245`** | **`87.8%` `T=1` early exits** |
+
+> **Takeaway:** All three looped configurations achieved **zero regressions (`-0 losses`)**, eliminated every length cap (`9 → 0`), and were **faster in real wall-clock latency than Stock `T=1`**! Notably, the post-hoc calibrated `HaltingHead` exited **87.8% of tokens at `T=1`** (`1.245` average passes) while pushing accuracy from **`55.0%` → `100.0%` (`+45 pp`)**.
+
+### Suite 2 — 100% Unseen Real Coding Benchmark (`stage1_v3/rlvr_pool.jsonl`, KodCode + LeetCode, Offset 64)
 
 #### Track A — Native BF16 (`ai-sage/GigaChat4-37B-A4B-bf16`)
 
 | Configuration | Pass Rate (%) | Passed / Total | Paired `+Wins / -Losses` (vs `T=1`) | Mean Tokens | Token Δ vs `T=1` | Avg Effective Passes | LoopSpec Accept / `T=1` Exit |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Stock `T=1`** *(baseline)* | *TBD* | *TBD* | — | *TBD* | `0.0%` | `1.00` | — |
-| **Looped `T=2` (`LoopSpec K=4`)** | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | `2.00` | *TBD* |
-| **Looped `T=3` (`LoopSpec K=4` + Adaptive `LoopCD`)** | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | `3.00` | *TBD* |
-| **Looped `T=3` (`HaltingHead`, $\tau=0.70$)** | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* |
+| **Stock `T=1`** *(baseline)* | *Running* | *Running* | — | *Running* | `0.0%` | `1.000` | — |
+| **Looped `T=2` (`LoopSpec K=4`)** | *Running* | *Running* | *Running* | *Running* | *Running* | `2.000` | *Running* |
+| **Looped `T=3` (`LoopSpec K=4` + Adaptive `LoopCD`)** | *Running* | *Running* | *Running* | *Running* | *Running* | `3.000` | *Running* |
+| **Looped `T=3` (`HaltingHead`, $\tau=0.70$)** | *Running* | *Running* | *Running* | *Running* | *Running* | *Running* | *Running* |
 
 #### Track B — Local 24 GB NVFP4 (`primitive-ai/GigaChat4-37B-A4B-NVFP4`)
 
