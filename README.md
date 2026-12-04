@@ -116,10 +116,10 @@ Running real 37B-A4B hybrid MoE training & RLVR rollouts exposed several non-tri
 
 | Configuration | Pass Rate (%) | Passed / Total | Paired `+Wins / -Losses` (vs `T=1`) | Mean Tokens | Token Δ vs `T=1` | Avg Effective Passes | LoopSpec Accept / `T=1` Exit |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Stock `T=1`** *(baseline)* | *Running* | *Running* | — | *Running* | `0.0%` | `1.000` | — |
-| **Looped `T=2` (`LoopSpec K=4`)** | *Running* | *Running* | *Running* | *Running* | *Running* | `2.000` | *Running* |
-| **Looped `T=3` (`LoopSpec K=4` + Adaptive `LoopCD`)** | *Running* | *Running* | *Running* | *Running* | *Running* | `3.000` | *Running* |
-| **Looped `T=3` (`HaltingHead`, $\tau=0.70$)** | *Running* | *Running* | *Running* | *Running* | *Running* | *Running* | *Running* |
+| **Stock `T=1`** *(baseline)* | *Pending* | *Pending* | — | *Pending* | `0.0%` | `1.000` | — |
+| **Looped `T=2` (`LoopSpec K=4`)** | *Pending* | *Pending* | *Pending* | *Pending* | *Pending* | `2.000` | *Pending* |
+| **Looped `T=3` (`LoopSpec K=4` + Adaptive `LoopCD`)** | *Pending* | *Pending* | *Pending* | *Pending* | *Pending* | `3.000` | *Pending* |
+| **Looped `T=3` (`HaltingHead`, $\tau=0.70$)** | *Pending* | *Pending* | *Pending* | *Pending* | *Pending* | *Pending* | *Pending* |
 
 #### Track B — Local 24 GB NVFP4 (`primitive-ai/GigaChat4-37B-A4B-NVFP4`)
 
