@@ -78,7 +78,7 @@ Every stage runs in a fresh Python subprocess (zero VRAM fragmentation carryover
 
 ### 5. Key Systems & Engineering Fixes Solved Along the Way
 
-Running real 37B-A4B hybrid MoE training & RLVR rollouts exposed several non-trivial bugs that we diagnosed, fixed, and locked behind **18 automated pytest gates (`F0–F15`)**:
+Running real 37B-A4B hybrid MoE training & RLVR rollouts exposed several non-trivial bugs that we diagnosed, fixed, and locked behind **19 automated pytest gates (`F0–F16`)**:
 - **Deterministic Zero-Atomic MoE Combine (`0.00e+00` Step-0 Parity):** PyTorch's `final.index_add_` uses non-deterministic CUDA `atomicAdd`, causing 1-ULP rounding drift that flipped Top-8 expert ties across 32 layers (`0.625–1.50` logit divergence even on `T=1 vs T=1`). Replacing it with `argsort(stable=True)` + `inv_order` `index_select` + deterministic `.sum(dim=1)` restored bit-exact **`Step-0 max |dlogit| = 0.00e+00`** on real 37B GPUs.
 - **Single-Output Inline-Checkpoint Router Diversity (`-8.5 GB` Peak VRAM at `T=4`):** Returning `(x, router_probs)` from `torch.utils.checkpoint(..., use_reentrant=False)` caused `router_pass_diversity_loss` to unpack all `36` core checkpoint frames simultaneously at the start of `backward()`. Attaching per-layer diversity inline via `_AttachLossToTensorFn` restores strictly sequential 1-layer-at-a-time recomputation with **`0.00e+00` exact gradient parity** — dropping 24 GB RTX 5090M peak VRAM from `>24.4 GB (OOM)` to **`21.4–21.9 GB`**.
 - **24× Sparse Active-Expert NVFP4 Decode + Bit-Exact DSA Fast-Path + Batched Rollouts:** During small-batch inference (`N <= 16`), NVFP4 unpacks only unique active experts (`8/192` at `N=1`); DSA skips 64-head indexer scoring when `kv_len <= index_topk (2048)`; and `generate_tokens_batch()` runs `G=4` zero-padding RLVR rollouts in parallel (~3.5× faster).
@@ -88,14 +88,14 @@ Running real 37B-A4B hybrid MoE training & RLVR rollouts exposed several non-tri
 
 ## Benchmarks & Results
 
-> **Status:** **Track A (Native BF16, RTX PRO 6000 96 GB)** has completed all 6 stages end-to-end (`ckpt_final.safetensors` + `halting_head.safetensors` exported). **Track B (Local 24 GB NVFP4, RTX 5090M)** has finished Stage 1A v2 (600/600) and is currently running Stage 1B v2 (`@ 3072`).
+> **Status:** **Track A (Native BF16, RTX PRO 6000 96 GB)** has completed all 6 training stages + **Suite 1 & Suite 2 paired benchmarks** (`export_v2/`) and is currently running **Suite 3 Official GigaChat 4 Model-Card Benchmarks (AIME 2025, GPQA Diamond, LiveCodeBench v6)**. **Track B (Local 24 GB NVFP4, RTX 5090M)** has completed **Stage 1A v2 (600/600)** and **Stage 1B v2 (600/600 @ 3072, zero OOM!)** and is currently running **Stage 2 Frontier RLVR**.
 
 ### Training Progress & Hardware Telemetry
 
 | Track | Base Precision | Hardware | Stage 1A v2 (600 @ 2k) | Stage 1B v2 (600 @ 4k/3k) | Stage 2 RLVR (200) + HaltingHead | Step-0 Parity | Peak VRAM | Throughput |
 | :--- | :--- | :--- | :--- | :--- | :--- | :---: | :---: | :---: |
 | **Track A (BF16)** | `ai-sage/GigaChat4-37B-A4B-bf16` | Colab G4 (RTX PRO 6000 96 GB) | **Done (600/600)** (`r_jacc: 0.976→0.76`) | **Done (600/600 @ 4k)** (`r_jacc: 0.78`) | **Done (200 + 200)** (`export_v2/`) | `0.00e+00` | `86.2 GB` (2k) / `95.8 GB` (4k) | `~5.5 s/step` (2k) / `~3.8 s/step` (4k) |
-| **Track B (NVFP4)** | `primitive-ai/GigaChat4-37B-A4B-NVFP4` | Local RTX 5090M 24 GB | **Done (600/600)** (`r_jacc: 0.976→0.70`) | *Running (3k ctx)* | *Queued* | `0.00e+00` | `22.15 GB` (2k) / `23.95 GB` (3k) | `~29 s/step` (2k) / `~17 s/step` (3k) |
+| **Track B (NVFP4)** | `primitive-ai/GigaChat4-37B-A4B-NVFP4` | Local RTX 5090M 24 GB | **Done (600/600)** (`r_jacc: 0.976→0.70`) | **Done (600/600 @ 3k)** *(zero OOM!)* | *Running Stage 2 RLVR* | `0.00e+00` | `22.15 GB` (2k) / `24.54 GB` (3k) | `~29 s/step` (2k) / `~17 s/step` (3k) |
 
 ### Suite 1 — Paired Verified Python Bugfix Benchmark (`seed=999001`, 20 Problems, `max_new_tokens=1536`)
 
@@ -110,16 +110,28 @@ Running real 37B-A4B hybrid MoE training & RLVR rollouts exposed several non-tri
 
 > **Takeaway:** All three looped configurations achieved **zero regressions (`-0 losses`)**, eliminated every length cap (`9 → 0`), and were **faster in real wall-clock latency than Stock `T=1`**! Notably, the post-hoc calibrated `HaltingHead` exited **87.8% of tokens at `T=1`** (`1.245` average passes) while pushing accuracy from **`55.0%` → `100.0%` (`+45 pp`)**.
 
-### Suite 2 — 100% Unseen Real Coding Benchmark (`stage1_v3/rlvr_pool.jsonl`, KodCode + LeetCode, Offset 64)
+### Suite 2 — 100% Unseen Real Coding Benchmark (`stage1_v3/rlvr_pool.jsonl`, 14 KodCode + 5 LeetCode + 1 Bugfix, Offset 64)
 
-#### Track A — Native BF16 (`ai-sage/GigaChat4-37B-A4B-bf16`)
+#### Track A — Native BF16 (`ai-sage/GigaChat4-37B-A4B-bf16`, RTX PRO 6000 96 GB)
 
-| Configuration | Pass Rate (%) | Passed / Total | Paired `+Wins / -Losses` (vs `T=1`) | Mean Tokens | Token Δ vs `T=1` | Avg Effective Passes | LoopSpec Accept / `T=1` Exit |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Stock `T=1`** *(baseline)* | *Pending* | *Pending* | — | *Pending* | `0.0%` | `1.000` | — |
-| **Looped `T=2` (`LoopSpec K=4`)** | *Pending* | *Pending* | *Pending* | *Pending* | *Pending* | `2.000` | *Pending* |
-| **Looped `T=3` (`LoopSpec K=4` + Adaptive `LoopCD`)** | *Pending* | *Pending* | *Pending* | *Pending* | *Pending* | `3.000` | *Pending* |
-| **Looped `T=3` (`HaltingHead`, $\tau=0.70$)** | *Pending* | *Pending* | *Pending* | *Pending* | *Pending* | *Pending* | *Pending* |
+| Configuration | Pass Rate (%) | Passed / Total | Paired `+Wins / -Losses` (vs `T=1`) | Mean Tokens | Token Δ vs `T=1` | Length Caps | Wall Time | Avg Effective Passes | LoopSpec Accept / `T=1` Exit |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Stock `T=1`** *(baseline)* | `40.0%` | `8 / 20` | — | `1032.1` | `0.0%` | `7` | `1242.8 s` | `1.000` | — |
+| **Looped `T=2` (`LoopSpec K=4`)** | `45.0%` | `9 / 20` | **`+1 / -0` (`+1`)** | `753.8` | **`-27.0%`** | `4` | `1628.5 s` | `2.000` | `82.3%` (`4.28 tok/verify`) |
+| **Looped `T=3` (`LoopSpec K=4` + Adaptive `LoopCD`)** | `40.0%` | `8 / 20` | `+2 / -2` (`0`) | **`668.5`** | **`-35.2%`** | `3` | `1601.9 s` | `3.000` | `82.4%` (`4.29 tok/verify`) |
+| **Looped `T=3` (`HaltingHead`, $\tau=0.70$)** | **`55.0%`** | **`11 / 20`** | **`+3 / -0` (`+3`)** | `812.0` | **`-21.3%`** | **`3`** | **`1233.2 s`** *(-0.8%)* | **`1.156`** | **`92.2%` `T=1` early exits** |
+
+> **Takeaway:** On 100% unseen real KodCode + LeetCode problems (strictly disjoint from all SFT/RLVR data), **Adaptive `HaltingHead` (`T=3`)** outperforms even fixed `T=3` — raising accuracy from **`40.0%` → `55.0%` (`+15.0 pp`, `+3 / -0` zero regressions!)**, cutting tokens by **`-21.3%`** and length caps by more than half (`7 → 3`), while running **faster than Stock `T=1`** (`1233.2 s` vs `1242.8 s`) at only **`1.156` average passes per token** (`92.2%` `T=1` early exits)!
+
+### Suite 3 — Official GigaChat 4 Model-Card Benchmarks (`scripts/eval_official_benchmarks.py`)
+
+*Currently running on Track A (RTX PRO 6000 96 GB) — paired Stock `T=1` vs Looped `T=2 / T=3 / HaltingHead` across Reasoning and Instant modes:*
+
+| Benchmark | Split | Official Sber Ref (Reasoning / Instant) | Stock `T=1` | Looped `T=2` | Looped `T=3` | Looped `T=3` (`HaltingHead`) |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| **AIME 2025** | `math-ai/aime25` (30/30) | `88.0%` / `39.0%` | *Running* | *Running* | *Running* | *Running* |
+| **GPQA Diamond** | `fingertap/GPQA-Diamond` (60) | `70.0%` / `55.0%` | *Queued* | *Queued* | *Queued* | *Queued* |
+| **LiveCodeBench v6** | `code_generation_lite` `test6` (40) | `85.0%` / `52.0%` | *Queued* | *Queued* | *Queued* | *Queued* |
 
 #### Track B — Local 24 GB NVFP4 (`primitive-ai/GigaChat4-37B-A4B-NVFP4`)
 
