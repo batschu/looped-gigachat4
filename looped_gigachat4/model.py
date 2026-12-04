@@ -2530,11 +2530,13 @@ class LoopedGigaChat4(nn.Module):
         finish_reason = "length"
         next_logits = logits[:, -1, :]
 
-        for _ in range(max_new_tokens):
+        for step_i in range(max_new_tokens):
             tok_id, _ = self._sample_next_token(next_logits[0], temperature=temperature, top_p=top_p)
             generated.append(tok_id)
             if tok_id in eos_ids:
                 finish_reason = "stop"
+                break
+            if (step_i + 1) >= max_new_tokens:
                 break
             if tok_id == self.cfg.think_start_id:
                 in_think = True

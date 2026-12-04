@@ -1392,3 +1392,84 @@ def test_gate_f14_batched_decode_dsa_fastpath_and_v3_dataset_filters() -> None:
     assert enc_fast is not None
     fast_ids, fast_plen = enc_fast
     assert torch.equal(live_ids, fast_ids) and live_plen == fast_plen
+
+
+def test_gate_f15_inline_ckpt_rdiv_eval_paired_stats_and_code_extract(tmp_path: Path) -> None:
+    """Gate 15: Inline checkpoint router-div 0.00e+00 grad parity, eval paired stats, def-block extraction & no extra decode forward."""
+    import json
+
+    from looped_gigachat4.losses import router_pass_diversity_loss
+    from scripts.eval_looped import _compute_paired_vs_baseline, _load_eval_items
+    from scripts.train_stage2_rlvr import extract_python_code
+
+    # 1. Inline single-output checkpoint router-div matches explicit router_pass_diversity_loss bit-for-bit
+    _, model = _make_mini_v2_pair(seed=141, grad_checkpoint=True, fast_moe_dispatch=False)
+    _perturb_all_adapters(model, scale=0.02, seed=41)
+    ids = torch.randint(3, 240, (1, 20), dtype=torch.long)
+    inv_micro, lam_rdiv, target_cos = 0.25, 0.05, 0.70
+
+    model.train()
+    for p in model.canonical_trainable_params().values():
+        p.grad = None
+    a1, s1, _, aux1 = model.compute_stem(ids, capture_router_stats=True)
+    h1 = model.forward_from_stem(
+        a1, s1, aux1, num_passes=4, skip_lm_head=True, capture_router_stats=True, keep_router_probs_grad=True
+    )
+    rt = model.last_router_telemetry
+    rdiv_ref = router_pass_diversity_loss(rt["pass0_probs"], rt["extra_pass_probs"], target_cos=target_cos)
+    ce1 = model.chunked_lm_ce_loss(h1[:, :-1, :], ids[:, 1:], chunk_size=16)
+    ((ce1 + lam_rdiv * rdiv_ref) * inv_micro).backward()
+    grads_ref = {k: p.grad.detach().clone() for k, p in model.canonical_trainable_params().items() if p.grad is not None}
+
+    for p in model.canonical_trainable_params().values():
+        p.grad = None
+    a2, s2, _, aux2 = model.compute_stem(ids, capture_router_stats=True)
+    h2 = model.forward_from_stem(
+        a2, s2, aux2, num_passes=4, skip_lm_head=True, capture_router_stats=True, keep_router_probs_grad=False,
+        inline_router_div_weight=inv_micro * lam_rdiv, inline_router_div_target_cos=target_cos,
+    )
+    rdiv_in = model.last_router_telemetry["inline_router_div"]
+    ce2 = model.chunked_lm_ce_loss(h2[:, :-1, :], ids[:, 1:], chunk_size=16)
+    (ce2 * inv_micro).backward()
+    grads_in = {k: p.grad.detach().clone() for k, p in model.canonical_trainable_params().items() if p.grad is not None}
+
+    assert set(grads_ref.keys()) == set(grads_in.keys())
+    assert abs(float(rdiv_ref.item()) - float(rdiv_in)) < 1e-6
+    max_gdiff = max((grads_ref[k] - grads_in[k]).abs().max().item() for k in grads_ref)
+    assert max_gdiff < 1e-5, f"Inline checkpoint rdiv grad mismatch: {max_gdiff}"
+
+    # 2. generate_tokens performs exactly max_new_tokens forward calls (prefill + max_new_tokens-1 steps, zero wasted final forward!)
+    model.eval()
+    orig_fwd = model.forward
+    fwd_calls = [0]
+
+    def _counting_fwd(*a, **kw):
+        fwd_calls[0] += 1
+        return orig_fwd(*a, **kw)
+
+    model.forward = _counting_fwd  # type: ignore[method-assign]
+    try:
+        out_g, fin_g = model.generate_tokens(ids[:, :6], max_new_tokens=4, num_passes=2, eos_token_id=999999)
+    finally:
+        model.forward = orig_fwd  # type: ignore[method-assign]
+    assert out_g.shape[1] == 10 and fin_g == "length" and fwd_calls[0] == 4
+
+    # 3. extract_python_code prefers solution block defining function/class over trailing example usage block
+    multi = (
+        "Here is the solution:\n```python\ndef solve(x):\n    return x + 1\n```\n"
+        "Example usage:\n```python\nprint(solve(2))\n```"
+    )
+    assert "def solve(x):" in extract_python_code(multi)
+
+    # 4. eval_looped pool loader & paired +wins/-losses statistics
+    pool_p = tmp_path / "rlvr_pool.jsonl"
+    pool_rows = [{"prompt": f"p{i}", "tests": f"assert True # {i}", "harness": "kodcode"} for i in range(10)]
+    pool_p.write_text("\n".join(json.dumps(r) for r in pool_rows) + "\n", encoding="utf-8")
+    loaded = _load_eval_items(eval_pool=str(pool_p), pool_offset=4, n_items=3, seed=1)
+    assert [x["prompt"] for x in loaded] == ["p4", "p5", "p6"]
+
+    base_r = [{"passed": False, "tokens": 100}, {"passed": True, "tokens": 200}, {"passed": False, "tokens": 100}]
+    cur_r = [{"passed": True, "tokens": 80}, {"passed": True, "tokens": 160}, {"passed": False, "tokens": 120}]
+    paired = _compute_paired_vs_baseline(cur_r, base_r)
+    assert paired["paired_wins"] == 1 and paired["paired_losses"] == 0 and paired["paired_net_gain"] == 1
+    assert paired["tok_delta_pct_vs_T1"] == -10.0

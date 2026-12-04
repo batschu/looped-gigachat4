@@ -70,9 +70,12 @@ PYTHON_BLOCK_RE = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.DOTALL | re.I
 
 
 def extract_python_code(text: str) -> str:
-    blocks = PYTHON_BLOCK_RE.findall(text)
+    blocks = [b.strip() for b in PYTHON_BLOCK_RE.findall(text) if b.strip()]
     if blocks:
-        return blocks[-1].strip()
+        # Prefer the last fenced block defining a function/class so trailing example usage
+        # blocks (e.g. ```python\nprint(solve(3))\n```) do not shadow the actual solution.
+        def_blocks = [b for b in blocks if re.search(r"^\s*(?:async\s+def|def|class)\s+\w+", b, re.MULTILINE)]
+        return def_blocks[-1] if def_blocks else blocks[-1]
     return text.strip()
 
 

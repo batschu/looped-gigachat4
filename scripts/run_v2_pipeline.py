@@ -275,12 +275,12 @@ def main() -> None:
             cmd_h += ["--backup-dir", str(runs_dir / "halting")]
         _run_step("STEP 5/6: Post-Hoc Calibrated Router-Entropy HaltingHead", cmd_h, repo_root, env)
 
-    # 6) Paired Eval & Final Export
+    # 6) Paired Eval (single model load, single T=1 baseline pass, real unseen held-out RLVR pool!) & Final Export
+    eval_dir = runs_dir / "eval"
+    scoreboard_path = eval_dir / "scoreboard.json"
     if not args.skip_eval:
-        eval_dir = runs_dir / "eval"
-        _run_step(
-            "STEP 6A/6: Paired Eval (T=1 vs T=2 vs T=3 LoopSpec + Adaptive LoopCD)",
-            [
+        if not scoreboard_path.exists():
+            eval_cmd = [
                 sys.executable,
                 "-u",
                 "scripts/eval_looped.py",
@@ -295,47 +295,37 @@ def main() -> None:
                 "--loop-cd-omega",
                 "0.15",
                 "--loop-cd-adaptive",
-                "--n-items",
-                str(args.eval_items),
-                "--max-new-tokens",
-                str(args.rlvr_max_new_tokens),
-                "--out",
-                str(eval_dir / "scoreboard.json"),
-            ],
-            repo_root,
-            env,
-        )
-        _run_step(
-            "STEP 6B/6: Adaptive Halting Eval (T=1 vs T=3 HaltingHead)",
-            [
-                sys.executable,
-                "-u",
-                "scripts/eval_looped.py",
-                *common_model,
-                "--adapter",
-                str(final_ckpt),
-                "--passes",
-                "1,3",
-                "--adaptive-halt",
-                "--halting-head",
-                str(halt_ckpt),
+                "--also-adaptive-halt",
                 "--halt-threshold",
                 "0.70",
-                "--loop-cd-omega",
-                "0.15",
-                "--loop-cd-adaptive",
+                "--eval-pool",
+                str(data_dir / "rlvr_pool.jsonl"),
+                "--pool-offset",
+                "64",
                 "--n-items",
                 str(args.eval_items),
                 "--max-new-tokens",
                 str(args.rlvr_max_new_tokens),
                 "--out",
-                str(eval_dir / "scoreboard_halting.json"),
-            ],
-            repo_root,
-            env,
-        )
+                str(scoreboard_path),
+            ]
+            if halt_ckpt.exists():
+                eval_cmd += ["--halting-head", str(halt_ckpt)]
+            _run_step(
+                "STEP 6/6: Paired Eval (T=1 vs T=2 vs T=3 LoopSpec + Adaptive HaltingHead on Unseen Pool)",
+                eval_cmd,
+                repo_root,
+                env,
+            )
+        else:
+            print(f"[skip] Paired eval scoreboard already present: {scoreboard_path}", flush=True)
 
-    for src in (final_ckpt, final_ckpt.with_suffix(".json"), halt_ckpt, halt_ckpt.with_suffix(".json")):
+    # Export canonical ckpt_final.* + halting_head.* + scoreboard.json
+    if final_ckpt.exists():
+        shutil.copy2(final_ckpt, export_dir / "ckpt_final.safetensors")
+        if final_ckpt.with_suffix(".json").exists():
+            shutil.copy2(final_ckpt.with_suffix(".json"), export_dir / "ckpt_final.json")
+    for src in (halt_ckpt, halt_ckpt.with_suffix(".json"), scoreboard_path):
         if src.exists():
             shutil.copy2(src, export_dir / src.name)
     print(f"\n[DONE] ALL 6 STAGES COMPLETE! Export ready -> {export_dir}", flush=True)
