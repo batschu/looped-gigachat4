@@ -835,6 +835,28 @@ def _enable_grouped_mm_moe_on_module(moe_mod: nn.Module) -> bool:
     moe_mod._grouped_swiglu_limit = swiglu_limit
 
     def _grouped_moe(self_moe, hidden_states: torch.Tensor, topk_indices: torch.Tensor, topk_weights: torch.Tensor) -> torch.Tensor:
+        n_tokens = int(hidden_states.shape[0])
+        num_e = int(self_moe._grouped_num_experts)
+        if (not hidden_states.requires_grad) and n_tokens <= 4 and num_e > 16:
+            # Sparse decode path (B <= 4 tokens): gather only the ~8-32 active experts and run two dense
+            # BF16 bmm's instead of a 192-group grouped_mm with mostly-empty groups. torch._grouped_mm is
+            # host-bound on sm_80 (A100: 4.5 tok/s, 16% SM) -> same BF16 matmul math, far fewer launches.
+            top_k = int(topk_indices.shape[1])
+            active_e, inv_e = torch.unique(topk_indices.reshape(-1), return_inverse=True)
+            n_act = int(active_e.numel())
+            w_gu = self_moe._grouped_w_gate_up.index_select(0, active_e)  # [A, 2I, H]
+            x_b = hidden_states.unsqueeze(0).expand(n_act, n_tokens, -1)
+            gu = torch.bmm(x_b, w_gu.transpose(1, 2))  # [A, N, 2I]
+            del w_gu
+            act = _swiglu_limit_fwd(gu, self_moe._grouped_swiglu_limit)
+            w_dn = self_moe._grouped_w_down.index_select(0, active_e)  # [A, H, I]
+            out = torch.bmm(act, w_dn.transpose(1, 2))  # [A, N, H]
+            del w_dn
+            inv = inv_e.view(n_tokens, top_k)
+            tok_b = torch.arange(n_tokens, device=hidden_states.device).unsqueeze(1).expand(n_tokens, top_k)
+            picked = out[inv, tok_b]  # [N, K, H]
+            combined = (picked.to(dtype=topk_weights.dtype) * topk_weights.unsqueeze(-1)).sum(dim=1)
+            return combined.to(dtype=hidden_states.dtype)
         x_sorted, inv_order, offs = _dispatch_grouped_tokens_det(
             hidden_states, topk_indices, self_moe._grouped_num_experts
         )
