@@ -14,6 +14,7 @@ and automatically skips any stage whose final checkpoint already exists in ``--r
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shutil
 import subprocess
@@ -63,6 +64,7 @@ def main() -> None:
     env["USE_HUB_KERNELS"] = "NO"
     env["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
     env["TOKENIZERS_PARALLELISM"] = "false"
+    env.setdefault("OMP_NUM_THREADS", "4")
 
     common_model = ["--model", args.model, "--dtype", args.dtype, "--compile-gated-norm"]
     if args.load_in_4bit:
@@ -186,14 +188,24 @@ def main() -> None:
     assert s1b_ckpt.exists(), f"Stage 1B v2 checkpoint missing: {s1b_ckpt}"
 
     # 4) Stage 2 Batched Frontier GSPO RLVR + CoT-Compression
+    # Split rollout (no_grad -> 4.0 GB headroom fits ~25/31 NVFP4 MoE layers in 24 GB VRAM)
+    # from GSPO update (10.5 GB backward headroom) in separate clean subprocesses.
     s2_ckpt = runs_dir / "stage2_rlvr" / "ckpt_final.safetensors"
     if not s2_ckpt.exists():
-        cmd_s2 = [
+        rollouts_file = local_runs / "stage2_rlvr" / "rollouts.jsonl"
+        progress_file = local_runs / "stage2_rlvr" / "rollouts_progress.json"
+        rollouts_done = False
+        if progress_file.exists() and rollouts_file.exists():
+            try:
+                prog = json.loads(progress_file.read_text(encoding="utf-8"))
+                rollouts_done = int(prog.get("completed_problems", 0)) >= int(args.rlvr_problems)
+            except Exception:
+                rollouts_done = False
+
+        s2_common = [
             sys.executable,
             "-u",
             "scripts/train_stage2_rlvr.py",
-            "--phase",
-            "all",
             *common_model,
             "--stage1-ckpt",
             str(s1b_ckpt),
@@ -235,13 +247,21 @@ def main() -> None:
             "--ckpt-every",
             "50",
             "--rollouts-file",
-            str(local_runs / "stage2_rlvr" / "rollouts.jsonl"),
+            str(rollouts_file),
             "--out",
             str(local_runs / "stage2_rlvr"),
         ]
         if local_runs != runs_dir:
-            cmd_s2 += ["--backup-dir", str(runs_dir / "stage2_rlvr")]
-        _run_step("STEP 4/6: Stage 2 Batched Frontier RLVR + CoT-Compression", cmd_s2, repo_root, env)
+            s2_common += ["--backup-dir", str(runs_dir / "stage2_rlvr")]
+
+        if not rollouts_done:
+            cmd_s2_roll = [*s2_common, "--phase", "rollout", "--vram-headroom-gb", "4.0", "--resume-rollouts"]
+            _run_step("STEP 4A/6: Stage 2 Batched Frontier RLVR Rollouts (Fast VRAM Budget)", cmd_s2_roll, repo_root, env)
+        else:
+            print(f"[skip] Stage 2 rollouts already complete: {rollouts_file}", flush=True)
+
+        cmd_s2_upd = [*s2_common, "--phase", "update", "--vram-headroom-gb", "10.5"]
+        _run_step("STEP 4B/6: Stage 2 GSPO Policy Update + KL Anchoring", cmd_s2_upd, repo_root, env)
     final_ckpt = s2_ckpt if s2_ckpt.exists() else s1b_ckpt
 
     # 5) Post-Hoc Router-Entropy HaltingHead

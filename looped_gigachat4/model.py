@@ -295,6 +295,35 @@ _NVFP4_E2M1_VALUES: Tuple[float, ...] = (
 )
 _NVFP4_LUT_CACHE: Dict[Tuple[str, torch.dtype], torch.Tensor] = {}
 _GROUPED_MM_OK_CACHE: Dict[Tuple[str, torch.dtype], bool] = {}
+_NVFP4_GPU_STAGE_CACHE: Dict[Tuple[str, Tuple[int, ...], Tuple[int, ...]], Tuple[torch.Tensor, ...]] = {}
+
+
+def _get_nvfp4_gpu_stage(
+    dev: torch.device,
+    n_act: int,
+    gu_packed: torch.Tensor,
+    gu_scale: torch.Tensor,
+    gu_inv_gscale: torch.Tensor,
+    down_packed: torch.Tensor,
+    down_scale: torch.Tensor,
+    down_inv_gscale: torch.Tensor,
+) -> Tuple[torch.Tensor, ...]:
+    """Return shared reusable GPU staging buffers for direct pinned-RAM async DMA of active NVFP4 experts."""
+    key = (str(dev), tuple(gu_packed.shape[1:]), tuple(down_packed.shape[1:]))
+    bufs = _NVFP4_GPU_STAGE_CACHE.get(key)
+    if bufs is None or int(bufs[0].shape[0]) < n_act:
+        # Grow in 32-expert increments (<= ~190 MB VRAM shared across all CPU-offloaded MoE layers)
+        cap = max(32, ((int(n_act) + 31) // 32) * 32)
+        bufs = (
+            torch.empty((cap, *gu_packed.shape[1:]), dtype=gu_packed.dtype, device=dev),
+            torch.empty((cap, *gu_scale.shape[1:]), dtype=gu_scale.dtype, device=dev),
+            torch.empty((cap, *gu_inv_gscale.shape[1:]), dtype=gu_inv_gscale.dtype, device=dev),
+            torch.empty((cap, *down_packed.shape[1:]), dtype=down_packed.dtype, device=dev),
+            torch.empty((cap, *down_scale.shape[1:]), dtype=down_scale.dtype, device=dev),
+            torch.empty((cap, *down_inv_gscale.shape[1:]), dtype=down_inv_gscale.dtype, device=dev),
+        )
+        _NVFP4_GPU_STAGE_CACHE[key] = bufs
+    return bufs
 
 
 def _get_nvfp4_byte_lut(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
@@ -344,6 +373,13 @@ def _dequant_nvfp4_3d(
     global _COMPILED_NVFP4_DEQUANT_FN
     if packed.is_cuda and hasattr(torch, "compile"):
         if _COMPILED_NVFP4_DEQUANT_FN is None:
+            try:
+                import torch._dynamo as _dynamo
+
+                if getattr(_dynamo.config, "cache_size_limit", 8) < 32:
+                    _dynamo.config.cache_size_limit = 32
+            except Exception:
+                pass
             _COMPILED_NVFP4_DEQUANT_FN = torch.compile(_dequant_nvfp4_3d_eager, dynamic=True)
         return _COMPILED_NVFP4_DEQUANT_FN(packed, scale, inv_gscale, byte_lut)
     return _dequant_nvfp4_3d_eager(packed, scale, inv_gscale, byte_lut)
@@ -599,27 +635,59 @@ def _enable_nvfp4_moe_on_module(
             if n_act < (num_e // 2):
                 dev = hidden_states.device
                 lut = _get_nvfp4_byte_lut(dev, hidden_states.dtype)
-                sel = active_e.to(device=self_moe._nvfp4_gu_packed.device)
-                gu_p = self_moe._nvfp4_gu_packed.index_select(0, sel)
-                gu_s = self_moe._nvfp4_gu_scale.index_select(0, sel)
-                gu_g = self_moe._nvfp4_gu_inv_gscale.index_select(0, sel)
-                dn_p = self_moe._nvfp4_down_packed.index_select(0, sel)
-                dn_s = self_moe._nvfp4_down_scale.index_select(0, sel)
-                dn_g = self_moe._nvfp4_down_inv_gscale.index_select(0, sel)
-                if gu_p.device != dev:
-                    gu_p = gu_p.to(device=dev, non_blocking=True)
-                    gu_s = gu_s.to(device=dev, non_blocking=True)
-                    gu_g = gu_g.to(device=dev, non_blocking=True)
-                    dn_p = dn_p.to(device=dev, non_blocking=True)
-                    dn_s = dn_s.to(device=dev, non_blocking=True)
-                    dn_g = dn_g.to(device=dev, non_blocking=True)
-                w_gu = _dequant_nvfp4_3d_eager(gu_p, gu_s, gu_g, lut)
-                w_dn = _dequant_nvfp4_3d_eager(dn_p, dn_s, dn_g, lut)
+                if self_moe._nvfp4_gu_packed.device != dev and dev.type == "cuda":
+                    # Direct per-expert hardware PCIe DMA from pinned CPU RAM into shared reusable GPU
+                    # staging buffers (0% CPU copy, zero OpenMP contention, ~23 GB/s PCIe 4.0 x16!).
+                    s_gup, s_gus, s_gug, s_dnp, s_dns, s_dng = _get_nvfp4_gpu_stage(
+                        dev,
+                        n_act,
+                        self_moe._nvfp4_gu_packed,
+                        self_moe._nvfp4_gu_scale,
+                        self_moe._nvfp4_gu_inv_gscale,
+                        self_moe._nvfp4_down_packed,
+                        self_moe._nvfp4_down_scale,
+                        self_moe._nvfp4_down_inv_gscale,
+                    )
+                    src_gup = self_moe._nvfp4_gu_packed
+                    src_gus = self_moe._nvfp4_gu_scale
+                    src_gug = self_moe._nvfp4_gu_inv_gscale
+                    src_dnp = self_moe._nvfp4_down_packed
+                    src_dns = self_moe._nvfp4_down_scale
+                    src_dng = self_moe._nvfp4_down_inv_gscale
+                    for k_i, eid in enumerate(active_e.tolist()):
+                        s_gup[k_i].copy_(src_gup[eid], non_blocking=True)
+                        s_gus[k_i].copy_(src_gus[eid], non_blocking=True)
+                        s_gug[k_i].copy_(src_gug[eid], non_blocking=True)
+                        s_dnp[k_i].copy_(src_dnp[eid], non_blocking=True)
+                        s_dns[k_i].copy_(src_dns[eid], non_blocking=True)
+                        s_dng[k_i].copy_(src_dng[eid], non_blocking=True)
+                    gu_p, gu_s, gu_g = s_gup[:n_act], s_gus[:n_act], s_gug[:n_act]
+                    dn_p, dn_s, dn_g = s_dnp[:n_act], s_dns[:n_act], s_dng[:n_act]
+                else:
+                    sel = active_e.to(device=self_moe._nvfp4_gu_packed.device)
+                    gu_p = self_moe._nvfp4_gu_packed.index_select(0, sel)
+                    gu_s = self_moe._nvfp4_gu_scale.index_select(0, sel)
+                    gu_g = self_moe._nvfp4_gu_inv_gscale.index_select(0, sel)
+                    dn_p = self_moe._nvfp4_down_packed.index_select(0, sel)
+                    dn_s = self_moe._nvfp4_down_scale.index_select(0, sel)
+                    dn_g = self_moe._nvfp4_down_inv_gscale.index_select(0, sel)
+                    if gu_p.device != dev:
+                        gu_p = gu_p.to(device=dev, non_blocking=True)
+                        gu_s = gu_s.to(device=dev, non_blocking=True)
+                        gu_g = gu_g.to(device=dev, non_blocking=True)
+                        dn_p = dn_p.to(device=dev, non_blocking=True)
+                        dn_s = dn_s.to(device=dev, non_blocking=True)
+                        dn_g = dn_g.to(device=dev, non_blocking=True)
+                # Use compiled Triton dequant & free w_gu before unpacking w_dn to halve transient VRAM
+                w_gu = _dequant_nvfp4_3d(gu_p, gu_s, gu_g, lut)
                 if n_tokens == 1:
                     x_b = hidden_states.unsqueeze(0).expand(n_act, 1, -1)
                     gu = torch.bmm(x_b, w_gu.transpose(1, 2)).squeeze(1)
+                    del w_gu
                     act = _swiglu_limit_fwd(gu, self_moe._nvfp4_swiglu_limit)
+                    w_dn = _dequant_nvfp4_3d(dn_p, dn_s, dn_g, lut)
                     out = torch.bmm(act.unsqueeze(1), w_dn.transpose(1, 2)).squeeze(1)
+                    del w_dn
                     final = (
                         out.index_select(0, inv_e).to(dtype=topk_weights.dtype) * topk_weights[0].unsqueeze(-1)
                     ).sum(dim=0, keepdim=True)
@@ -628,8 +696,11 @@ def _enable_nvfp4_moe_on_module(
                     hidden_states, inv_e.view_as(topk_indices), n_act
                 )
                 gu = _grouped_mm_op(x_sorted, w_gu.transpose(1, 2), offs)
+                del w_gu
                 act = _swiglu_limit_fwd(gu, self_moe._nvfp4_swiglu_limit)
+                w_dn = _dequant_nvfp4_3d(dn_p, dn_s, dn_g, lut)
                 out_sorted = _grouped_mm_op(act, w_dn.transpose(1, 2), offs)
+                del w_dn
                 return _combine_grouped_tokens_det(out_sorted, inv_order, topk_weights, hidden_states.dtype)
 
         x_sorted, inv_order, offs = _dispatch_grouped_tokens_det(hidden_states, topk_indices, num_e)
@@ -983,6 +1054,7 @@ def load_gigachat4_base(
     compile_gated_norm: bool = False,
     core_start: int = 8,
     core_end: int = 20,
+    vram_headroom_gb: float = 10.5,
 ) -> nn.Module:
     """Load frozen GigaChat4 base model across BF16 (G4), NVFP4 (~26 GB), FP8 (H100/A100 80GB), or 4-bit NF4."""
     # MUST disable HF hub kernels BEFORE/DURING from_pretrained so transformers>=5.25
@@ -1011,6 +1083,7 @@ def load_gigachat4_base(
             device=device,
             core_start=core_start,
             core_end=core_end,
+            vram_headroom_gb=vram_headroom_gb,
         )
     else:
         load_kw: Dict[str, Any] = {

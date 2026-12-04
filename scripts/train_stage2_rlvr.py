@@ -362,6 +362,14 @@ def main() -> None:
     ap.add_argument("--log-every-tokens", type=int, default=128, help="Live decode heartbeat interval in tokens (0=off)")
     ap.add_argument("--draft-k", type=int, default=4, help="Draft block length K when --loopspec-rollouts is enabled")
     ap.add_argument("--max-train-seq-len", type=int, default=4096, help="Cap full rollout length during Phase 2 GSPO backward to bound VRAM")
+    ap.add_argument(
+        "--vram-headroom-gb",
+        type=float,
+        default=None,
+        help="NVFP4 VRAM headroom GiB (default: 4.0 for --phase rollout so ~25/31 MoE layers fit in 24GB VRAM, 10.5 for update/all)",
+    )
+    ap.add_argument("--resume-rollouts", action="store_true", help="Resume Phase 1 rollouts from existing rollouts.jsonl + progress sidecar")
+    ap.add_argument("--start-problem-idx", type=int, default=-1, help="Explicit 0-based problem index to resume from (overrides progress sidecar)")
     ap.add_argument("--out", default="runs/stage2_rlvr")
     ap.add_argument("--backup-dir", default=None)
     ap.add_argument("--ckpt-every", type=int, default=50)
@@ -390,6 +398,11 @@ def main() -> None:
     else:
         cfg = GigaChat4LoopConfig()
 
+    eff_headroom = (
+        float(args.vram_headroom_gb)
+        if args.vram_headroom_gb is not None
+        else (4.0 if args.phase == "rollout" else 10.5)
+    )
     tok = AutoTokenizer.from_pretrained(args.model, trust_remote_code=True)
     base = load_gigachat4_base(
         args.model,
@@ -400,6 +413,7 @@ def main() -> None:
         compile_gated_norm=args.compile_gated_norm,
         core_start=cfg.core_start,
         core_end=cfg.core_end,
+        vram_headroom_gb=eff_headroom,
     )
     model = LoopedGigaChat4(base, cfg)
     model.load_adapters(args.stage1_ckpt, strict=False)
@@ -439,8 +453,56 @@ def main() -> None:
                 for p in synth
             ]
         model.eval()
+        progress_path = rollouts_path.with_name(f"{rollouts_path.stem}_progress.json")
         all_rows: List[Dict[str, Any]] = []
+        start_idx = 0
+        if args.resume_rollouts:
+            if rollouts_path.exists():
+                all_rows = [json.loads(ln) for ln in rollouts_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            if args.start_problem_idx >= 0:
+                start_idx = int(args.start_problem_idx)
+            elif progress_path.exists():
+                try:
+                    prog = json.loads(progress_path.read_text(encoding="utf-8"))
+                    start_idx = int(prog.get("completed_problems", 0))
+                except Exception:
+                    start_idx = 0
+            elif all_rows:
+                start_idx = max(int(r.get("problem_idx", -1)) for r in all_rows) + 1
+            if start_idx > 0 or all_rows:
+                print(
+                    f"[rlvr] Resuming rollouts from problem {start_idx + 1}/{len(problems)} "
+                    f"(loaded {len(all_rows)} existing rollouts from {rollouts_path})",
+                    flush=True,
+                )
+
+        def _flush_rollout_state(completed_n: int, write_rows: bool = False) -> None:
+            if write_rows:
+                tmp_r = rollouts_path.with_suffix(".jsonl.tmp")
+                with tmp_r.open("w", encoding="utf-8") as f:
+                    for r in all_rows:
+                        f.write(json.dumps(r) + "\n")
+                os.replace(tmp_r, rollouts_path)
+                _mirror(rollouts_path, backup_dir)
+            tmp_p = progress_path.with_suffix(".json.tmp")
+            tmp_p.write_text(
+                json.dumps(
+                    {
+                        "completed_problems": int(completed_n),
+                        "n_problems": len(problems),
+                        "kept_total": len(all_rows),
+                        "seed": int(args.seed),
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            os.replace(tmp_p, progress_path)
+            _mirror(progress_path, backup_dir)
+
         for idx, prob in enumerate(problems):
+            if idx < start_idx:
+                continue
             prompt_ids = tok.apply_chat_template(
                 [{"role": "user", "content": prob["prompt"]}],
                 add_generation_prompt=True,
@@ -530,6 +592,7 @@ def main() -> None:
                     f"in {time.time() - t1_t0:.1f}s",
                     flush=True,
                 )
+                _flush_rollout_state(idx + 1, write_rows=False)
                 continue
 
             # G on-policy rollouts (batched same-depth G-way GPU pass by default -> ~3.5x faster & cleaner RLOO!)
@@ -639,13 +702,11 @@ def main() -> None:
                 cot_min_chars=args.cot_min_chars,
             )
             # Keep only groups with non-zero reward variance (skip degenerate all-0 / all-1 groups)
+            added_rows = False
             if any(abs(g["advantage"]) > 1e-4 for g in group_items):
                 all_rows.extend(group_items)
-                if len(all_rows) % (max(1, args.group_size) * 4) == 0:
-                    with rollouts_path.open("w", encoding="utf-8") as f:
-                        for r in all_rows:
-                            f.write(json.dumps(r) + "\n")
-                    _mirror(rollouts_path, backup_dir)
+                added_rows = True
+            _flush_rollout_state(idx + 1, write_rows=added_rows)
             mean_gen = int(sum(len(g["full_ids"]) - len(g["prompt_ids"]) for g in group_items) / max(1, len(group_items)))
             ls_msg = f" | ls_acc={100.0 * ls_accepted / max(1, ls_drafted):.1f}%" if args.loopspec_rollouts else ""
             print(
@@ -654,10 +715,7 @@ def main() -> None:
                 flush=True,
             )
 
-        with rollouts_path.open("w", encoding="utf-8") as f:
-            for r in all_rows:
-                f.write(json.dumps(r) + "\n")
-        _mirror(rollouts_path, backup_dir)
+        _flush_rollout_state(len(problems), write_rows=True)
         print(f"[rollout] Saved {len(all_rows)} non-degenerate rollouts -> {rollouts_path}", flush=True)
 
     # ---------------- PHASE 2: GSPO UPDATE WITH KL + STOP-GUARD + RETENTION ----------------
