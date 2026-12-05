@@ -258,23 +258,17 @@ def main() -> None:
     ap.add_argument("--mini-smoke", action="store_true", help="Fast local CPU smoke run on MiniGigaChat4")
     args = ap.parse_args()
 
-    # Apply preset overrides if requested
+    # Presets only fill values the caller did NOT pass explicitly on the CLI, so e.g. the pipeline's
+    # ``--seq-len 3072`` for 24 GB GPUs is honoured instead of being silently reset to 4096.
+    explicit = {a.split("=", 1)[0].lstrip("-").replace("-", "_") for a in sys.argv[1:] if a.startswith("--")}
+    preset_vals: Dict[str, Any] = {}
     if args.preset == "stage1a":
-        args.steps = 600
-        args.seq_len = 2048
-        args.grad_accum = 4
-        args.lr = 1e-4
-        args.lora_lr = 3e-5
-        args.t2_prob = 0.45
-        args.thinking_mix = 0.75
+        preset_vals = dict(steps=600, seq_len=2048, grad_accum=4, lr=1e-4, lora_lr=3e-5, t2_prob=0.45, thinking_mix=0.75)
     elif args.preset == "stage1b":
-        args.steps = 600
-        args.seq_len = 4096
-        args.grad_accum = 2
-        args.lr = 2e-5
-        args.lora_lr = 7e-6
-        args.t2_prob = 0.65
-        args.thinking_mix = 0.80
+        preset_vals = dict(steps=600, seq_len=4096, grad_accum=2, lr=2e-5, lora_lr=7e-6, t2_prob=0.65, thinking_mix=0.80)
+    for k, v in preset_vals.items():
+        if k not in explicit:
+            setattr(args, k, v)
 
     # Apply v2 preset defaults (explicit CLI flags override)
     if args.v2:

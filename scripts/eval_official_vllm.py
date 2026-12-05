@@ -3,7 +3,9 @@
 
 Same items and graders as scripts/eval_official_benchmarks.py. One process per T.
 Batched like the Qwen Colab harness (``--batch-size 4``, ``--max-num-seqs 4``).
-HaltingHead and LoopSpec stay on the PyTorch harness.
+Reasoning budget defaults to 262144 new tokens (a cap, not a target length);
+``--max-model-len`` must fit prompt + that cap. HaltingHead and LoopSpec stay
+on the PyTorch harness.
 """
 from __future__ import annotations
 
@@ -28,6 +30,14 @@ from scripts.eval_official_benchmarks import (  # noqa: E402
     load_official_benchmark,
 )
 from scripts.eval_looped import _compute_paired_vs_baseline  # noqa: E402
+
+
+def _paired_row(rec: Dict[str, Any]) -> Dict[str, Any]:
+    """Official JSONL uses ``ok`` / ``toks``. The PyTorch pairing helper expects ``passed`` / ``tokens``."""
+    return {
+        "passed": bool(rec.get("passed", rec.get("ok"))),
+        "tokens": int(rec.get("tokens", rec.get("toks", 0))),
+    }
 
 
 def _grade(bench: str, raw: str, item: Dict[str, Any], lcb_max_tests: int) -> tuple[bool, str, str]:
@@ -59,15 +69,22 @@ def main() -> None:
     ap.add_argument("--limit-gpqa", type=int, default=60)
     ap.add_argument("--limit-lcb", type=int, default=40)
     ap.add_argument("--lcb-max-tests", type=int, default=20)
-    ap.add_argument("--max-new-tokens-reasoning", type=int, default=3072)
-    ap.add_argument("--max-new-tokens-instant", type=int, default=768)
-    ap.add_argument("--gpu-memory-utilization", type=float, default=0.85)
-    ap.add_argument("--max-model-len", type=int, default=8192)
+    ap.add_argument("--max-new-tokens-reasoning", type=int, default=262144)
+    ap.add_argument("--max-new-tokens-instant", type=int, default=2048)
+    ap.add_argument("--gpu-memory-utilization", type=float, default=0.95)
+    ap.add_argument("--max-model-len", type=int, default=266240, help="Must fit prompt + --max-new-tokens-reasoning")
     ap.add_argument("--block-size", type=int, default=4096)
     ap.add_argument("--max-num-seqs", type=int, default=4)
     ap.add_argument("--batch-size", type=int, default=4)
     ap.add_argument("--cache-dir", default=None)
     args = ap.parse_args()
+    print(
+        f"[official-vllm] adapter={args.adapter} "
+        f"reasoning={args.max_new_tokens_reasoning} instant={args.max_new_tokens_instant} "
+        f"max_model_len={args.max_model_len} gpu_util={args.gpu_memory_utilization} "
+        f"batch={args.batch_size} lcb={args.limit_lcb}",
+        flush=True,
+    )
 
     os.environ["VLLM_LOOPED_CKPT"] = str(Path(args.adapter).resolve())
     os.environ["VLLM_LOOPED_OVERRIDE_GIGACHAT4"] = "1"
@@ -143,7 +160,6 @@ def main() -> None:
                     pending_indices = [i for i in range(len(items)) if i not in done]
                     gen_toks = 0
                     gen_s = 0.0
-                    params = SamplingParams(temperature=0.0, max_tokens=max_toks)
 
                     with log_p.open("a", encoding="utf-8") as fh:
                         bs = max(1, int(args.batch_size))
@@ -158,6 +174,9 @@ def main() -> None:
                                 )
                                 for idx in chunk_ids
                             ]
+                            room = min(len(tok.encode(p, add_special_tokens=False)) for p in prompts)
+                            n_out = max(1, min(max_toks, int(args.max_model_len) - room - 1))
+                            params = SamplingParams(temperature=0.0, max_tokens=n_out)
                             t0 = time.time()
                             outs = llm.generate(prompts, params, use_tqdm=False)
                             dt = time.time() - t0
@@ -211,7 +230,10 @@ def main() -> None:
                     if T == 1:
                         t1_cache[bkey] = per_item
                     elif bkey in t1_cache:
-                        run_summary["paired_vs_T1"] = _compute_paired_vs_baseline(per_item, t1_cache[bkey])
+                        run_summary["paired_vs_T1"] = _compute_paired_vs_baseline(
+                            [_paired_row(r) for r in per_item],
+                            [_paired_row(r) for r in t1_cache[bkey]],
+                        )
 
                     scoreboard.setdefault(bkey, {"n_items": len(items), "max_new_tokens": max_toks, "runs": {}})
                     scoreboard[bkey]["runs"][tag] = run_summary
