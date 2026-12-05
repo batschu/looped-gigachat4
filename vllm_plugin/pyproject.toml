@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-looped-gigachat4"
+version = "0.1.0"
+description = "Out-of-tree vLLM plugin for LoopedGigaChat4 (frozen GigaChat4 + recurrent-depth adapter)."
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.10"
+dependencies = [
+    "safetensors>=0.4.0",
+    "torch>=2.5.0",
+]
+
+[project.entry-points."vllm.general_plugins"]
+looped_gigachat4 = "vllm_looped_gigachat4:register"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["vllm_looped_gigachat4*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = [".", ".."]
